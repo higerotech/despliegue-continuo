@@ -18,6 +18,10 @@ Las seis reglas, con la numeracion que usan las pruebas:
 4. Si la segunda pasada arranca mal, se vuelve a la version anterior.
 5. La vuelta atras tambien termina con el Compose de la version anterior.
 6. La configuracion lleva secretos y no sale por ningun sitio.
+
+La vuelta atras no parte del Compose del disco, que ya es el nuevo y puede ser
+justo lo que falla: usa el de la version anterior, leido antes de tocar nada,
+guardado en memoria y pasado a Docker Compose por la entrada estandar.
 """
 
 from __future__ import annotations
@@ -25,6 +29,7 @@ from __future__ import annotations
 import asyncio
 import json
 import ssl
+import sys
 import threading
 import time
 from dataclasses import replace
@@ -67,6 +72,7 @@ INVALIDO = "services: esto no es un mapa\n"
 
 BARRA = chr(92)
 TIMEOUT = -1  # el codigo con el que `_run` marca un comando que agoto su limite
+NO_VINO = object()  # distingue no pasar `entrada` de pasarla vacia
 
 
 # ---------------------------------------------------------------- el doble
@@ -77,25 +83,44 @@ class Mundo:
 
     `escribe` es la tarea de un solo uso: por cada tag, el Compose que deja en
     disco durante su `up`. Como el de verdad, ese `up` ya habia leido el fichero.
+
+    Con `entrada`, el Compose es ese texto y no el del disco. Tiene que ser lo
+    que respondio `config`: lo que no lo sea va a `quejas`, que se comprueban
+    tras cada despliegue porque el deployer se tragaria una excepcion.
+
+    `fallo` recibe el Compose que se ejecuta. Un servicio que no arranca falla
+    con cualquier tag: si el doble mirase el tag, no veria ese error al volver.
     """
 
     def __init__(self, raiz: Path) -> None:
-        self.compose = raiz / "docker-compose.yml"
-        self.entorno = raiz / ".env"
+        self.raiz = raiz
+        # En una subcarpeta, como en Yggdrasil: la carpeta del Compose no es la
+        # del proyecto, y las rutas relativas parten de la primera.
+        self.compose = raiz / "deploy" / "docker-compose.yml"
+        self.compose.parent.mkdir()
+        self.entorno = self.compose.parent / ".env"
         self.compose.write_text(VIEJO, encoding="utf-8")
         self.escribe: dict[str, object] = {}
         self.escribe_env: dict[str, str] = {}
         # Lo que hay en marcha: (tag, Compose con el que se arranco).
         self.corre: tuple[str, str] | None = None
+        self.corre_env = ""
+        # Todo lo ejecutado, tambien `config`; y lo que vino por la entrada.
+        self.cronica: list[tuple[str, str]] = []
+        self.por_entrada: list[tuple[str, str]] = []
+        self.leidos: dict[tuple[str, ...], tuple[str, str, str]] = {}
+        self.quejas: list[str] = []
         self.operaciones: list[tuple[str, str]] = []
         self.configs: list[list[str]] = []
         self.salidas_config: list[str] = []
         # Variables sin definir: cada lectura avisa de ellas (ver `_avisos`).
-        self.sin_definir: list[str] = []
+        self.sin_definir: list[str] = ["NIVEL"]
         self.fallo = lambda op, tag, compose: None
         self.sano = lambda tag, compose: True
 
     def olvidar(self) -> None:
+        self.cronica.clear()
+        self.por_entrada.clear()
         self.operaciones.clear()
         self.configs.clear()
         self.salidas_config.clear()
@@ -142,16 +167,51 @@ class Mundo:
             return "\n".join(x.strip(" :") for x in lineas if x.startswith("  ") and x[2] != " ")
         if "--no-interpolate" not in args:
             lineas = [x.replace("${IMAGE_TAG}", tag) for x in lineas]
-            if self.entorno.exists():
-                lineas += self.entorno.read_text(encoding="utf-8").splitlines()
-        salida = "\n".join(self._avisos() + [f"{x}  {CANARIO}" for x in lineas])
+            lineas += self._leer_env().splitlines()
+        lineas = [f"{x}  {CANARIO}" for x in lineas]
+        self.leidos[tuple(lineas)] = (texto, tag, self._leer_env())
+        salida = "\n".join(self._avisos() + lineas)
         self.salidas_config.append(salida)
         return salida
 
-    async def ejecutar(self, app: AppConfig, args: list[str], tag: str) -> str:
+    def _leer_env(self) -> str:
+        return self.entorno.read_text(encoding="utf-8") if self.entorno.exists() else ""
+
+    def _exigir(self, cierto: bool, queja: str) -> None:
+        if not cierto:
+            self.quejas.append(queja)
+            raise AssertionError(queja)
+
+    def _de_la_entrada(self, op: str, args: list[str], tag: str, entrada) -> tuple[str, str]:
+        """(Compose, .env) del texto que llega por la entrada estandar."""
+        self._exigir(bool(entrada), "`entrada` solo se pasa cuando hay texto")
+        self._exigir(op in ("pull", "up"), f"`entrada` en un {op}")
+        self._exigir(args[args.index("-f") + 1] == "-", "con `entrada` se lee de `-f -`")
+        self._exigir("--project-directory" in args, "sin --project-directory, las rutas cambian")
+        carpeta = Path(args[args.index("--project-directory") + 1])
+        self._exigir(carpeta == self.compose.parent, f"{carpeta} no es la carpeta del Compose")
+        # Compose no los entiende: "failed to parse -: yaml: line 2".
+        self._exigir('time="' not in entrada, "los avisos de Compose no son Compose")
+        texto, suyo, entorno = self.leidos.get(
+            tuple(x.rstrip() for x in entrada.splitlines() if x.strip()), (None, None, None)
+        )
+        self._exigir(texto is not None, "`entrada` no es lo que respondio `config`")
+        self._exigir(suyo == tag, f"se guardo con {suyo} y se aplica con {tag}")
+        self.por_entrada.append((op, tag))
+        return texto, entorno
+
+    async def ejecutar(self, app: AppConfig, args: list[str], tag: str, entrada=NO_VINO) -> str:
         await asyncio.sleep(0)
         op = next((a for a in args if a in ("pull", "up", "config")), " ".join(args))
-        compose = self._leer()
+        self._exigir(CANARIO not in " ".join(args), "la configuracion va en los argumentos: se ve con ps")
+        self._exigir(args[args.index("-p") + 1] == app.name, "otro proyecto de Compose")
+        self._exigir(op != "up" or {"-d", "--remove-orphans"} <= set(args), "un `up` incompleto")
+        if entrada is NO_VINO:
+            self._exigir(str(app.compose_path) in args, "no es el Compose de la app")
+            compose, entorno = self._leer(), self._leer_env()
+        else:
+            compose, entorno = self._de_la_entrada(op, args, tag, entrada)
+        self.cronica.append((op, tag))
         if op == "config":
             self.configs.append(list(args))
         error = self.fallo(op, tag, compose)
@@ -160,11 +220,13 @@ class Mundo:
         if error is not None:
             if op == "config":
                 self.salidas_config.append(getattr(error, "output", ""))
+            if op == "up" and error.command.endswith("up"):
+                self.corre = None  # deja contenedores en `created`: el servicio esta caido
             raise error
         if op == "config":
             return self._config(args, tag)
         if op == "up":
-            self.corre = (tag, compose)
+            self.corre, self.corre_env = (tag, compose), entorno
             nuevo = self.escribe.get(tag)
             if nuevo is not None:
                 texto = nuevo() if callable(nuevo) else nuevo
@@ -202,8 +264,8 @@ class DeployerSimulado(Deployer):
         self.esperas: list[float] = []
         self.resultados: list[DeployResult] = []
 
-    async def _run(self, app, args, tag):
-        return await self.mundo.ejecutar(app, args, tag)
+    async def _run(self, app, args, tag, *entrada, **por_nombre):
+        return await self.mundo.ejecutar(app, args, tag, *entrada, **por_nombre)
 
     async def _esperar(self, segundos):
         self.esperas.append(segundos)
@@ -285,7 +347,8 @@ class Banco:
         self.app = AppConfig(
             name="mi-api",
             repo="higerotech/mi-api",
-            project_dir=mundo.compose.parent,
+            project_dir=mundo.raiz,
+            compose_file="deploy/docker-compose.yml",
             image="ghcr.io/higerotech/mi-api",
             workflow="build",
             health_url=f"{servidor.url}/salud",
@@ -331,6 +394,7 @@ class Banco:
         self.cola.submit(app or self.app, sha, "d-1")
         await self.vaciar_cola()
         assert len(self.deployer.resultados) == antes + 1, "el despliegue revento"
+        assert self.mundo.quejas == []
         self.sin_secretos()
         return self.deployer.resultados[-1]
 
@@ -356,7 +420,7 @@ class Banco:
             "avisos": json.dumps(self.avisos),
         }
         for ruta in self.tmp_path.rglob("*"):
-            if ruta.is_file() and self.mundo.compose.parent not in ruta.parents:
+            if ruta.is_file() and self.mundo.raiz not in ruta.parents:
                 rastros[ruta.name] = ruta.read_text(encoding="utf-8", errors="replace")
         for donde, texto in rastros.items():
             assert CANARIO not in texto, f"la configuracion del Compose sale en: {donde}"
@@ -613,9 +677,9 @@ class TestSegundaPasada:
 # ------------------------------------------------------------------- regla 3
 
 
-def sin_red_para_lo_nuevo(op, tag, compose):
+def sin_red_para_lo_nuevo(op, _tag, compose):
     """La imagen que falta es la que solo aparece en el Compose nuevo."""
-    return no_descarga() if (op, tag, compose) == ("pull", TAG_NUEVO, CON_SERVICIO) else None
+    return no_descarga() if (op, compose) == ("pull", CON_SERVICIO) else None
 
 
 class TestLaSegundaPasadaNoDescarga:
@@ -815,8 +879,10 @@ class TestElReconciliadorLoRepite:
 # ------------------------------------------------------------------- regla 4
 
 
-def falla_el_segundo_up(op, tag, compose):
-    return no_arranca() if (op, tag, compose) == ("up", TAG_NUEVO, CON_SERVICIO) else None
+def falla_el_segundo_up(op, _tag, compose):
+    """El servicio nuevo no arranca, sea cual sea el tag: comando inexistente,
+    puerto ocupado, limite de memoria invalido."""
+    return no_arranca() if (op, compose) == ("up", CON_SERVICIO) else None
 
 
 class TestLaSegundaPasadaArrancaMal:
@@ -892,8 +958,9 @@ class TestLaSegundaPasadaArrancaMal:
 
     async def test_un_compose_nuevo_invalido_no_se_da_por_bueno_ni_se_filtra(self, banco, mundo):
         """El caso real: con el Compose roto en disco no falla solo `config`,
-        fallan todos los comandos, los del rollback incluidos, y Docker Compose
-        repite en cada error el valor que no entiende (comprobado con la 5.8.1).
+        fallan todos los comandos que lo lean, y Docker Compose repite en cada
+        error el valor que no entiende (comprobado con la 5.8.1). Se vuelve
+        porque la vuelta atras no lo lee.
         """
         await banco.version_anterior()
         mundo.escribe[TAG_NUEVO] = INVALIDO
@@ -901,11 +968,8 @@ class TestLaSegundaPasadaArrancaMal:
 
         resultado = await banco.desplegar(SHA_NUEVO)
 
-        assert resultado.ok is False and resultado.pull_failed is False
-        assert banco.estado["current_tag"] == TAG_VIEJO
-        # Se consiga o no volver atras, no se puede afirmar lo que no paso.
-        assert resultado.rolled_back is (mundo.corre == (TAG_VIEJO, VIEJO))
-        assert banco.avisos[-1]["rolled_back"] is resultado.rolled_back
+        self.comprobar_vuelta_atras(banco, mundo, resultado)
+        assert mundo.compose.read_text(encoding="utf-8") == VIEJO, "el disco queda reparado"
 
     @pytest.mark.parametrize("con_anterior", [True, False], ids=["rollback-off", "sin-anterior"])
     async def test_sin_vuelta_atras_posible_no_se_inventa(self, banco, mundo, con_anterior):
@@ -940,9 +1004,129 @@ class TestLaVueltaAtras:
         return banco
 
     async def test_recupera_tambien_el_compose(self, version_mala, mundo):
+        """De una pasada: lo que se aplica ya es el Compose anterior."""
+        resultado = await version_mala.desplegar(SHA_NUEVO)
+
+        assert [x for x in mundo.ordenes(TAG_VIEJO) if x != "salud"] == ["pull", "up"]
+        assert mundo.por_entrada == [("pull", TAG_VIEJO), ("up", TAG_VIEJO)]
+        assert mundo.corre == (TAG_VIEJO, VIEJO)
+        assert mundo.compose.read_text(encoding="utf-8") == VIEJO
+        assert resultado.rolled_back is True
+
+    async def test_el_compose_anterior_se_lee_antes_de_tocar_nada(self, version_mala, mundo):
+        """Despues ya no se puede: el disco tiene el nuevo."""
+        await version_mala.desplegar(SHA_NUEVO)
+
+        primera = min(mundo.cronica.index((op, TAG_NUEVO)) for op in ("pull", "up"))
+        assert ("config", TAG_VIEJO) in mundo.cronica[:primera]
+
+    async def test_recupera_tambien_el_env(self, version_mala, mundo):
+        mundo.entorno.write_text("NIVEL=info\n", encoding="utf-8")
+        mundo.escribe[TAG_NUEVO] = VIEJO
+        mundo.escribe_env[TAG_NUEVO] = "NIVEL=debug\n"
+
+        resultado = await version_mala.desplegar(SHA_NUEVO)
+
+        assert mundo.ups(TAG_NUEVO) == 2, "el cambio del .env se aplico"
+        assert resultado.rolled_back is True
+        assert (mundo.corre, mundo.corre_env) == ((TAG_VIEJO, VIEJO), "NIVEL=info\n")
+
+    @pytest.mark.parametrize("variables", [[], ["CLAVE_API", "NIVEL", "ZONA"]],
+                             ids=["sin-avisos", "con-avisos"])
+    async def test_los_avisos_de_compose_no_llegan_a_la_entrada(
+        self, version_mala, mundo, variables
+    ):
+        """Con uno delante, Compose responde "failed to parse -" y no se vuelve."""
+        mundo.sin_definir = variables
+        assert (await version_mala.desplegar(SHA_NUEVO)).rolled_back is True
+        assert mundo.por_entrada and mundo.corre == (TAG_VIEJO, VIEJO)
+
+    @pytest.mark.parametrize("codigo", [1, TIMEOUT], ids=["sin-red", "agota-su-limite"])
+    async def test_vuelve_aunque_no_pueda_descargar(self, version_mala, mundo, codigo):
+        """Las imagenes de lo que corria estan en el servidor. Si falta alguna, la
+        baja el `up`, y es el `up` el que decide."""
+        mundo.fallo = lambda op, tag, _: (
+            no_descarga(codigo) if (op, tag) == ("pull", TAG_VIEJO) else None
+        )
+
+        resultado = await version_mala.desplegar(SHA_NUEVO)
+
+        assert mundo.corre == (TAG_VIEJO, VIEJO)
+        assert resultado.rolled_back is True
+        assert resultado.pull_failed is False and resultado.will_retry is False
+
+    async def test_si_su_up_falla_no_se_da_por_revertido(self, version_mala, mundo):
+        mundo.fallo = lambda op, tag, _: no_arranca() if (op, tag) == ("up", TAG_VIEJO) else None
+
+        resultado = await version_mala.desplegar(SHA_NUEVO)
+
+        assert mundo.ups(TAG_VIEJO) == 1
+        assert resultado.ok is False and resultado.rolled_back is False
+        assert version_mala.cerrado(SHA_NUEVO)
+        aviso = version_mala.avisos[-1]
+        assert aviso["rolled_back"] is False and "en pie" not in aviso["text"]
+
+    async def test_no_tiene_segunda_pasada(self, version_mala, mundo):
+        mundo.escribe[TAG_NUEVO] = siempre_distinto()
+        mundo.escribe[TAG_VIEJO] = siempre_distinto()
+
+        resultado = await version_mala.desplegar(SHA_NUEVO)
+
+        assert mundo.ups(TAG_NUEVO) == 2 and mundo.ups(TAG_VIEJO) == 1
+        assert mundo.corre == (TAG_VIEJO, VIEJO)
+        assert resultado.rolled_back is True
+
+    @pytest.mark.parametrize("compose, fallo, sana", [
+        (CON_SERVICIO, falla_el_segundo_up, True),
+        (CON_SERVICIO, lambda op, tag, compose: (
+            no_descarga() if compose == CON_SERVICIO and op in ("pull", "up") else None), False),
+        (CON_SERVICIO, lambda op, tag, compose: (
+            no_descarga() if (tag, compose) == (TAG_VIEJO, CON_SERVICIO) and op != "config"
+            else None), False),
+        (INVALIDO, lambda op, tag, compose: config_roto() if compose == INVALIDO else None, True),
+    ], ids=["servicio-que-no-arranca", "imagen-no-descargable-y-no-sano",
+            "imagen-propia-sin-el-tag-anterior", "compose-no-valido"])
+    async def test_no_depende_de_que_el_compose_nuevo_funcione(
+        self, banco, mundo, compose, fallo, sana
+    ):
+        """Los cuatro fallan otra vez si la vuelta atras lee el Compose del disco."""
+        await banco.version_anterior()
+        mundo.escribe[TAG_NUEVO] = compose
+        mundo.fallo = fallo
+        mundo.sano = lambda tag, _: sana or tag == TAG_VIEJO
+
+        resultado = await banco.desplegar(SHA_NUEVO, con_prisa(banco.app))
+
+        TestLaSegundaPasadaArrancaMal.comprobar_vuelta_atras(banco, mundo, resultado)
+        assert mundo.compose.read_text(encoding="utf-8") == VIEJO
+
+
+def sin_lectura_previa(mundo, y_ademas=lambda op, tag, compose: None):
+    """El Compose anterior no se pudo leer a tiempo: no hay texto que guardar."""
+    return lambda op, tag, compose: (
+        config_roto() if (op, tag) == ("config", TAG_VIEJO) and not mundo.ups(TAG_NUEVO)
+        else y_ademas(op, tag, compose)
+    )
+
+
+class TestLaVueltaAtrasSinTextoGuardado:
+    """Regla 5 cuando no hay texto: se parte del Compose del disco, se compara y,
+    si cambio, hay segunda pasada. Es lo unico que se puede hacer."""
+
+    @pytest.fixture
+    async def version_mala(self, banco, mundo):
+        await banco.version_anterior()
+        mundo.escribe[TAG_NUEVO] = CON_SERVICIO
+        mundo.sano = lambda tag, _: tag == TAG_VIEJO
+        mundo.fallo = sin_lectura_previa(mundo)
+        banco.app = con_prisa(banco.app)
+        return banco
+
+    async def test_recupera_tambien_el_compose(self, version_mala, mundo):
         resultado = await version_mala.desplegar(SHA_NUEVO)
 
         assert [x for x in mundo.ordenes(TAG_VIEJO) if x != "salud"] == ["pull", "up"] * 2
+        assert mundo.por_entrada == []
         assert mundo.corre == (TAG_VIEJO, VIEJO)
         assert mundo.compose.read_text(encoding="utf-8") == VIEJO
         assert resultado.rolled_back is True
@@ -962,9 +1146,9 @@ class TestLaVueltaAtras:
     async def test_si_su_segunda_pasada_falla_no_se_da_por_revertido(
         self, version_mala, mundo, op_rota, error
     ):
-        mundo.fallo = lambda op, tag, _: (
+        mundo.fallo = sin_lectura_previa(mundo, lambda op, tag, _: (
             error if (op, tag) == (op_rota, TAG_VIEJO) and mundo.ups(TAG_VIEJO) else None
-        )
+        ))
 
         resultado = await version_mala.desplegar(SHA_NUEVO)
 
@@ -975,6 +1159,229 @@ class TestLaVueltaAtras:
         assert version_mala.cerrado(SHA_NUEVO)
         aviso = version_mala.avisos[-1]
         assert aviso["rolled_back"] is False and "en pie" not in aviso["text"]
+
+
+# --------------------------------------------------- un despliegue a medias
+
+
+class TestTrasUnDespliegueAMedias:
+    """La version nueva corre sin su Compose (`partial_tag`) y el disco ya lo tiene:
+    volver a leerlo daria el Compose nuevo como si fuera el anterior."""
+
+    @pytest.fixture
+    async def a_medias(self, banco, mundo):
+        await banco.version_anterior()
+        mundo.escribe |= {TAG_NUEVO: CON_SERVICIO, TAG_TERCERO: CON_SERVICIO}
+        mundo.fallo = sin_red_para_lo_nuevo
+        # Dos intentos: el segundo ya no pasa de la primera descarga.
+        for _ in range(2):
+            resultado = await banco.desplegar(SHA_NUEVO)
+            assert resultado.pull_failed and resultado.partial_tag == TAG_NUEVO
+        assert mundo.corre == (TAG_NUEVO, VIEJO)
+        assert mundo.compose.read_text(encoding="utf-8") == CON_SERVICIO
+        mundo.olvidar()
+        return banco
+
+    @staticmethod
+    def alinear_a_mano(banco, mundo, compose):
+        """Alguien repone la version anterior, el Compose incluido."""
+        mundo.compose.write_text(compose, encoding="utf-8")
+        mundo.corre = (TAG_VIEJO, compose)
+        despues = datetime.now(timezone.utc) + timedelta(minutes=5)
+        banco.fichero_estado.write_text(json.dumps(
+            banco.estado | {"updated_at": despues.isoformat(timespec="seconds")}
+        ), encoding="utf-8")
+
+    @pytest.mark.parametrize("sha", [SHA_NUEVO, SHA_TERCERO], ids=["reintento", "otro-commit"])
+    async def test_vuelve_con_el_compose_del_primer_intento(self, a_medias, mundo, sha):
+        mundo.fallo = falla_el_segundo_up
+
+        resultado = await a_medias.desplegar(sha)
+
+        assert resultado.ok is False and resultado.rolled_back is True
+        assert mundo.corre == (TAG_VIEJO, VIEJO)
+        assert mundo.por_entrada[-1] == ("up", TAG_VIEJO) and mundo.ups(TAG_VIEJO) == 1
+        assert mundo.compose.read_text(encoding="utf-8") == VIEJO
+        assert a_medias.cerrado(sha)
+
+    async def test_si_el_proceso_se_reinicio_parte_del_disco(self, a_medias, mundo):
+        a_medias.montar()  # otro proceso: lo guardado en memoria ya no esta
+        mundo.fallo = lambda *_: None
+        mundo.sano = lambda tag, _: tag == TAG_VIEJO
+
+        resultado = await a_medias.desplegar(SHA_NUEVO, con_prisa(a_medias.app))
+
+        assert mundo.por_entrada == [], "lo que hay en disco no es el Compose anterior"
+        assert mundo.ups(TAG_VIEJO) == 2
+        assert mundo.corre == (TAG_VIEJO, VIEJO)
+        assert resultado.rolled_back is True
+
+    async def test_al_terminar_bien_se_olvida(self, a_medias, mundo):
+        """Si no, el fallo siguiente volveria a un Compose de dos versiones atras."""
+        mundo.fallo = lambda *_: None
+        assert (await a_medias.desplegar(SHA_NUEVO)).ok
+        assert mundo.corre == (TAG_NUEVO, CON_SERVICIO)
+        mundo.escribe[TAG_TERCERO] = CON_PUERTO
+        mundo.fallo = lambda op, _, compose: (
+            no_arranca() if (op, compose) == ("up", CON_PUERTO) else None
+        )
+
+        resultado = await a_medias.desplegar(SHA_TERCERO)
+
+        assert resultado.rolled_back is True
+        assert mundo.corre == (TAG_NUEVO, CON_SERVICIO)
+
+    async def test_la_siguiente_descarga_fallida_lo_recuerda(self, a_medias, mundo):
+        mundo.fallo = lambda op, *_: no_descarga() if op == "pull" else None
+
+        resultado = await a_medias.desplegar(SHA_TERCERO)
+
+        assert resultado.pull_failed is True
+        assert resultado.partial_tag == TAG_NUEVO
+        assert f"Sigue {TAG_VIEJO}" not in a_medias.avisos[-1]["text"]
+
+    async def test_tras_alinear_a_mano_ya_no_esta_a_medias(self, a_medias, mundo):
+        self.alinear_a_mano(a_medias, mundo, VIEJO)
+        mundo.fallo = lambda op, *_: no_descarga() if op == "pull" else None
+
+        resultado = await a_medias.desplegar(SHA_TERCERO)
+
+        assert resultado.pull_failed is True
+        assert resultado.partial_tag is None
+        assert a_medias.avisos[-1]["text"] == aviso_corriente(resultado), "sigue la anterior"
+
+    async def test_tras_alinear_a_mano_no_vale_lo_guardado(self, a_medias, mundo):
+        """Quien alineo pudo corregir el Compose: el bueno es el del disco."""
+        self.alinear_a_mano(a_medias, mundo, CON_PUERTO)
+        mundo.escribe[TAG_VIEJO] = CON_PUERTO
+        mundo.fallo = falla_el_segundo_up
+
+        resultado = await a_medias.desplegar(SHA_TERCERO)
+
+        assert resultado.rolled_back is True
+        assert mundo.corre == (TAG_VIEJO, CON_PUERTO)
+
+
+# ------------------------------------------- el Compose del disco no se lee
+
+
+def compose_ilegible(detalle: str = "yaml invalido"):
+    """Falla todo lo que lea el fichero, y cada error repite la linea."""
+    return lambda op, tag, compose: config_roto(detalle) if compose == INVALIDO else None
+
+
+class TestElComposeDelServidorNoEsValido:
+    """No se toca nada y se repite, como una descarga fallida, pero no lo es: hay
+    que decir que el fichero esta mal, y sin ensenar lo que tiene."""
+
+    @staticmethod
+    def comprobar_aviso(aviso):
+        texto = aviso["text"].lower()
+        assert aviso["compose_unreadable"] is True
+        assert "sigue sha-" not in texto
+        assert "descarg" not in texto, "la descarga no tiene la culpa"
+        assert "compose" in texto and "valid" in texto
+        assert "a mano" in texto, "nadie lo va a arreglar solo"
+
+    @pytest.mark.parametrize("con_anterior", [True, False], ids=["con-anterior", "sin-anterior"])
+    async def test_no_toca_nada_y_se_repite(self, banco, mundo, con_anterior):
+        if con_anterior:
+            await banco.version_anterior()
+        mundo.compose.write_text(INVALIDO, encoding="utf-8")
+        mundo.fallo = compose_ilegible()
+        antes = (mundo.corre, banco.estado)
+
+        resultado = await banco.desplegar(SHA_NUEVO)
+
+        assert set(mundo.ordenes()) <= {"pull"}, "ni un `up`, ni de la nueva ni de la anterior"
+        assert (mundo.corre, banco.estado) == antes
+        assert resultado.ok is False and resultado.rolled_back is False
+        assert resultado.pull_failed is True and resultado.will_retry is True
+        assert not banco.cerrado(SHA_NUEVO)
+        assert resultado.compose_unreadable is True
+        assert resultado.as_dict()["compose_unreadable"] is True
+        assert banco.historico[-1]["compose_unreadable"] is True
+        self.comprobar_aviso(banco.avisos[-1])
+
+    async def test_el_error_es_fijo(self, banco, mundo):
+        await banco.version_anterior()
+        mundo.compose.write_text(INVALIDO, encoding="utf-8")
+        errores = []
+        for detalle in ("yaml invalido en la linea 7", "clave repetida: token"):
+            mundo.fallo = compose_ilegible(detalle)
+            resultado = await banco.desplegar(SHA_NUEVO)
+            assert detalle not in json.dumps([resultado.as_dict(), banco.avisos])
+            errores.append(resultado.error)
+
+        assert errores[0] and errores[0] == errores[1]
+
+    async def test_se_rinde_como_una_descarga_y_lo_dice(self, banco, mundo):
+        await banco.version_anterior()
+        mundo.compose.write_text(INVALIDO, encoding="utf-8")
+        mundo.fallo = compose_ilegible()
+
+        acciones = await TestElReconciliadorLoRepite().ciclos(banco, MAX_DESCARGAS + 1)
+
+        assert acciones == [DESPLEGAR] * MAX_DESCARGAS + [OMITIR]
+        assert [a["will_retry"] for a in banco.avisos] == [True, False]
+        for aviso in banco.avisos:
+            self.comprobar_aviso(aviso)
+        assert mundo.corre == (TAG_VIEJO, VIEJO)
+
+    async def test_al_corregir_el_fichero_se_despliega_solo(self, banco, mundo):
+        await banco.version_anterior()
+        mundo.compose.write_text(INVALIDO, encoding="utf-8")
+        mundo.fallo = compose_ilegible()
+        assert await TestElReconciliadorLoRepite().ciclos(banco, 1) == [DESPLEGAR]
+        mundo.compose.write_text(VIEJO, encoding="utf-8")
+
+        assert await TestElReconciliadorLoRepite().ciclos(banco, 1) == [DESPLEGAR]
+
+        resultado = banco.deployer.resultados[-1]
+        assert resultado.ok and resultado.compose_unreadable is False
+        assert mundo.corre == (TAG_NUEVO, VIEJO)
+
+    async def test_una_descarga_fallida_corriente_no_culpa_al_compose(self, banco, mundo):
+        await banco.version_anterior()
+        mundo.fallo = lambda op, *_: no_descarga() if op == "pull" else None
+
+        resultado = await banco.desplegar(SHA_NUEVO)
+
+        assert resultado.pull_failed is True and resultado.compose_unreadable is False
+        assert "anonymous token" in resultado.error, "este error si se puede ensenar"
+        assert banco.avisos[-1]["compose_unreadable"] is False
+
+    def test_es_falso_mientras_nadie_diga_lo_contrario(self):
+        resultado = DeployResult(app="mi-api", sha=SHA_NUEVO, tag=TAG_NUEVO, ok=True)
+        assert resultado.compose_unreadable is False
+        assert resultado.as_dict()["compose_unreadable"] is False
+
+
+# --------------------------------------------------- `_run`, el de verdad
+
+
+class TestLaEntradaEstandar:
+    """Lo unico que no pasa por el doble: que `_run` entregue el texto."""
+
+    @staticmethod
+    def python(codigo: str) -> list[str]:
+        return [sys.executable, "-c", f"import sys; {codigo}"]
+
+    async def test_el_texto_llega_entero(self, banco):
+        texto = VIEJO + "# con enie: \u00f1, y largo\n" + "x" * 200_000 + "\n"
+        salida = await Deployer(banco.settings)._run(
+            banco.app, self.python("sys.stdout.buffer.write(sys.stdin.buffer.read())"),
+            TAG_VIEJO, entrada=texto,
+        )
+        assert salida == texto
+
+    async def test_si_el_comando_falla_el_error_no_lo_lleva(self, banco):
+        with pytest.raises(CommandError) as fallo:
+            await Deployer(banco.settings)._run(
+                banco.app, self.python("sys.stdin.read(); sys.exit(3)"), TAG_VIEJO, entrada=CANARIO,
+            )
+        assert fallo.value.code == 3
+        assert CANARIO not in f"{fallo.value} {fallo.value.command} {fallo.value.output}"
 
 
 # ------------------------------------------------------------- regla 6 y campos
@@ -1001,8 +1408,8 @@ def _vuelta_atras(mundo):
 def _config_falla_al_volver(mundo):
     mundo.escribe[TAG_NUEVO] = CON_SERVICIO
     mundo.fallo = lambda op, tag, compose: (
-        config_roto() if (op, tag) == ("config", TAG_VIEJO) and mundo.ups(TAG_VIEJO)
-        else falla_el_segundo_up(op, tag, compose)
+        config_roto() if (op, tag) == ("config", TAG_VIEJO)
+        else no_arranca() if (op, tag, compose) == ("up", TAG_NUEVO, CON_SERVICIO) else None
     )
 
 
@@ -1040,6 +1447,18 @@ class TestLaConfiguracionNoSaleDeAqui:
         assert CANARIO not in json.dumps([banco.avisos, banco.cola.snapshot()])
 
 
+    @pytest.mark.parametrize("preparar", [_todo_bien, _vuelta_atras], ids=["ok", "vuelta-atras"])
+    async def test_ni_se_queda_en_memoria_al_cerrar_el_despliegue(self, banco, mundo, preparar):
+        await banco.version_anterior()
+        preparar(mundo)
+
+        await banco.desplegar(SHA_NUEVO)
+
+        assert banco.cerrado(SHA_NUEVO)
+        assert ("config", TAG_VIEJO) in mundo.cronica, "se leyo el Compose anterior"
+        assert CANARIO not in repr(vars(banco.deployer))
+
+
 class TestComposeReapplied:
     def test_es_falso_mientras_nadie_diga_lo_contrario(self):
         resultado = DeployResult(app="mi-api", sha=SHA_NUEVO, tag=TAG_NUEVO, ok=True)
@@ -1074,13 +1493,14 @@ class TestComposeReapplied:
         if config_falla:
             _config_falla(lambda mundo, tag: mundo.ups(tag))(mundo)
 
-        async def ejecutar(_self, app, args, tag):
-            return await mundo.ejecutar(app, args, tag)
+        async def ejecutar(_self, app, args, tag, *entrada, **por_nombre):
+            return await mundo.ejecutar(app, args, tag, *entrada, **por_nombre)
 
         monkeypatch.setattr(Deployer, "_run", ejecutar)
         (tmp_path / "apps.yml").write_text(json.dumps({"apps": [{
             "name": "mi-api", "repo": "higerotech/mi-api", "workflow": "build",
-            "project_dir": str(mundo.compose.parent), "image": "ghcr.io/higerotech/mi-api",
+            "project_dir": str(mundo.raiz), "compose_file": "deploy/docker-compose.yml",
+            "image": "ghcr.io/higerotech/mi-api",
             "health_url": f"{servidor.url}/salud", "health_interval": 0.01,
         }]}), encoding="utf-8")
         for clave, valor in {
@@ -1118,6 +1538,7 @@ class TestComposeReapplied:
         (entrada,) = status.json()["history"]
         assert entrada["ok"] is not config_falla
         assert entrada["compose_reapplied"] is not config_falla
+        assert entrada["compose_unreadable"] is False and mundo.quejas == []
         assert any(CANARIO in salida for salida in mundo.salidas_config)
         historico = (tmp_path / "logs" / "mi-api.jsonl").read_text(encoding="utf-8")
         for texto in (status.text, historico, json.dumps(servidor.avisos), caplog.text):

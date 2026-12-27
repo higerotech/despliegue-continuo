@@ -10,11 +10,17 @@ Yggdrasil: es lo que hace que `up -d` no vuelva antes de que el fichero cambie.
 `api` usa ademas una variable sin definir, a proposito: Compose avisa de ella en
 cada lectura con la hora puesta, y eso no es un cambio de la configuracion.
 
-Tres versiones, cada una con su Compose en `versiones/<tag>.yml`:
+Cada version tiene su Compose en `versiones/<tag>.yml`:
 
 * `sha-vieja` -> solo `api`, sana.
 * `sha-nueva` -> `api`, sana, y un servicio mas, `extra`.
 * `sha-rota`  -> lo mismo que la nueva, pero `api` termina nada mas arrancar.
+
+Y tres cuyo Compose es lo que falla. Al volver, el del disco sigue siendo ese:
+
+* `sha-comando`  -> `extra` tiene un comando que no existe.
+* `sha-propia`   -> ademas, `extra` usa una imagen que no existe con otro tag.
+* `sha-invalida` -> Compose no lo entiende.
 
 Necesita un Docker en marcha; si no lo hay, se salta.
 """
@@ -41,7 +47,13 @@ BASE_ROTA = "alpine:3.20"
 REPO_IMAGEN = f"cd-e2e-compose-{uuid.uuid4().hex[:8]}"
 
 SHA_VIEJA, SHA_NUEVA, SHA_ROTA = "vieja", "nueva", "rota"
-IMAGENES = {SHA_VIEJA: BASE_SANA, SHA_NUEVA: BASE_SANA, SHA_ROTA: BASE_ROTA}
+SHA_COMANDO, SHA_PROPIA, SHA_INVALIDA = "comando", "propia", "invalid"
+IMAGENES = {
+    SHA_VIEJA: BASE_SANA, SHA_NUEVA: BASE_SANA, SHA_ROTA: BASE_ROTA,
+    SHA_COMANDO: BASE_SANA, SHA_PROPIA: BASE_SANA, SHA_INVALIDA: BASE_SANA,
+}
+# Solo existe con el tag de la version que lo trae.
+IMAGEN_PROPIA = f"{REPO_IMAGEN}-extra:sha-{SHA_PROPIA}"
 
 COMPOSE = """\
 services:
@@ -71,6 +83,11 @@ EXTRA = """\
     init: true
     command: ["sleep", "600"]
 """
+NO_EXISTE = "/no/existe"
+# Sin `init`: con el, lo que arranca es tini y el `up` acaba bien.
+EXTRA_ROTO = EXTRA.replace('["sleep", "600"]', f'["{NO_EXISTE}"]').replace("    init: true\n", "")
+SECRETO = "s3cr3t0-que-compose-repite"
+INVALIDO = f'services:\n  api:\n    image: x\n    ports: ["{SECRETO}:80"]\n'
 
 
 def _correr(*args: str, timeout: int = 300, **extra) -> subprocess.CompletedProcess:
@@ -106,10 +123,12 @@ def imagenes():
                 assert _correr("docker", "pull", base).returncode == 0, f"no se pudo traer {base}"
         for sha, base in IMAGENES.items():
             assert _correr("docker", "tag", base, f"{REPO_IMAGEN}:sha-{sha}").returncode == 0
+        assert _correr("docker", "tag", BASE_ROTA, IMAGEN_PROPIA).returncode == 0
         yield
     finally:
         for sha in IMAGENES:
             _correr("docker", "rmi", f"{REPO_IMAGEN}:sha-{sha}", timeout=120)
+        _correr("docker", "rmi", IMAGEN_PROPIA, timeout=120)
 
 
 class Escenario:
@@ -122,6 +141,9 @@ class Escenario:
             SHA_VIEJA: solo_api,
             SHA_NUEVA: solo_api + EXTRA.format(base=BASE_ROTA),
             SHA_ROTA: solo_api + EXTRA.format(base=BASE_ROTA),
+            SHA_COMANDO: solo_api + EXTRA_ROTO.format(base=BASE_ROTA),
+            SHA_PROPIA: solo_api + EXTRA_ROTO.format(base=REPO_IMAGEN + "-extra:${IMAGE_TAG}"),
+            SHA_INVALIDA: INVALIDO,
         }
         (raiz / "versiones").mkdir()
         for sha, texto in self.compose.items():
@@ -145,10 +167,10 @@ class Escenario:
             docker_host="",  # el Docker del entorno, no el socket-proxy
         ))
 
-    def en_marcha(self) -> dict[str, str]:
-        """{servicio: imagen} de los contenedores que estan corriendo."""
+    def en_marcha(self, *todos: str) -> dict[str, str]:
+        """{servicio: imagen} de los contenedores que corren; con `-a`, de todos."""
         salida = _correr(
-            "docker", "ps", "--filter", f"label=com.docker.compose.project={self.proyecto}",
+            "docker", "ps", *todos, "--filter", f"label=com.docker.compose.project={self.proyecto}",
             "--format", '{{.Label "com.docker.compose.service"}} {{.Image}}', timeout=60,
         )
         assert salida.returncode == 0, salida.stderr
@@ -223,3 +245,25 @@ async def test_la_vuelta_atras_recupera_el_compose_anterior(escenario: Escenario
     assert escenario.en_marcha() == {"api": f"{REPO_IMAGEN}:sha-{SHA_VIEJA}"}
     assert escenario.responde()
     assert escenario.deployer.read_state(escenario.app)["current_tag"] == f"sha-{SHA_VIEJA}"
+
+
+@pytest.mark.parametrize("sha", [SHA_COMANDO, SHA_PROPIA, SHA_INVALIDA])
+async def test_vuelve_aunque_lo_que_falla_sea_el_compose_nuevo(escenario: Escenario, sha):
+    """El Compose del disco repetiria el mismo error: no se puede volver con el."""
+    assert (await escenario.deployer.deploy(escenario.app, SHA_VIEJA)).ok
+
+    mala = await escenario.deployer.deploy(escenario.app, sha)
+
+    assert mala.ok is False
+    if sha != SHA_INVALIDA:
+        assert NO_EXISTE in mala.error, "tiene que fallar por el servicio nuevo"
+    assert mala.rolled_back is True, [f"{p.name}: {p.detail}" for p in mala.steps]
+    assert escenario.responde()
+    assert escenario.en_marcha() == {"api": f"{REPO_IMAGEN}:sha-{SHA_VIEJA}"}
+    # Ni parado ni en `created`. `sync` si queda, terminado: es de un solo uso.
+    assert set(escenario.en_marcha("-a")) == {"api", "sync"}
+    assert escenario.compose_en_disco() == escenario.compose[SHA_VIEJA]
+    assert escenario.deployer.read_state(escenario.app)["current_tag"] == f"sha-{SHA_VIEJA}"
+    # El Compose de la invalida lleva un valor que Compose repite al fallar.
+    registro = escenario.raiz / "logs" / f"{escenario.proyecto}.jsonl"
+    assert SECRETO not in registro.read_text(encoding="utf-8")

@@ -67,10 +67,12 @@ class DeployerFalso(Deployer):
     async def _esperar(self, segundos):
         self.esperas.append(segundos)
 
-    async def _run(self, app, args, tag):
+    async def _run(self, app, args, tag, entrada=None):
         self.comandos.append(args)
         self.tags.append(tag)
-        unidos = " ".join(args)
+        # Solo la orden: la ruta temporal lleva el nombre de la prueba, y en
+        # `test_un_pull_fallido...` haria fallar tambien a `config`.
+        unidos = " ".join(args[args.index("-p") + 2:])
         for clave, error in self._fallos.items():
             if clave in unidos:
                 raise error
@@ -214,12 +216,12 @@ class PullInestable(DeployerFalso):
         self.veces = veces
         self.codigo = codigo
 
-    async def _run(self, app, args, tag):
+    async def _run(self, app, args, tag, entrada=None):
         if "pull" in args and self.veces > 0:
             self.veces -= 1
             self.comandos.append(args)
             raise CommandError("pull", self.codigo, "failed to fetch anonymous token")
-        return await super()._run(app, args, tag)
+        return await super()._run(app, args, tag, entrada)
 
     def cuantos(self, orden):
         return sum(orden in comando for comando in self.comandos)
