@@ -117,9 +117,14 @@ class TestCaminoCorrecto:
         deployer = DeployerFalso(settings)
         await deployer.deploy(hacer_app(proyecto), "1a2b3c4d")
 
-        assert deployer.tags == ["sha-1a2b3c4", "sha-1a2b3c4"]
-        assert "pull" in " ".join(deployer.comandos[0])
-        assert "up" in " ".join(deployer.comandos[1])
+        # Leer la configuracion del Compose no toca nada: aqui no cuenta (HIG-330).
+        ordenes = [
+            (comando, tag) for comando, tag in zip(deployer.comandos, deployer.tags, strict=True)
+            if "config" not in comando
+        ]
+        assert [tag for _, tag in ordenes] == ["sha-1a2b3c4", "sha-1a2b3c4"]
+        assert "pull" in ordenes[0][0]
+        assert "up" in ordenes[1][0]
 
     async def test_el_healthcheck_correcto_cierra_el_despliegue(
         self, settings, proyecto, servidor_sano
