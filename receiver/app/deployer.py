@@ -183,10 +183,10 @@ class Deployer:
             env=env,
             stdin=None if entrada is None else asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.STDOUT,
+            stderr=asyncio.subprocess.PIPE,
         )
         try:
-            stdout, _ = await asyncio.wait_for(
+            stdout, stderr = await asyncio.wait_for(
                 process.communicate(None if entrada is None else entrada.encode("utf-8")),
                 timeout=app.command_timeout,
             )
@@ -199,7 +199,9 @@ class Deployer:
 
         output = (stdout or b"").decode("utf-8", errors="replace")
         if process.returncode != 0:
+            output += (stderr or b"").decode("utf-8", errors="replace")
             raise CommandError(" ".join(args), process.returncode or -1, output)
+        # Sin stderr: un aviso de Docker delante del YAML de `config` lo estropea.
         return output
 
     def _compose(self, app: AppConfig, *args: str) -> list[str]:
@@ -240,8 +242,8 @@ class Deployer:
         except CommandError as exc:
             logger.warning("%s %s: docker compose config fallo con codigo %s", app.name, tag, exc.code)
             return None
-        # `_run` junta stderr, y los avisos de Compose cambian de hora y de orden
-        # en cada lectura del mismo fichero.
+        # Los avisos van por stderr y `_run` ya los aparta. Se quitan tambien aqui
+        # porque uno solo delante del YAML impediria volver atras.
         return "\n".join(linea for linea in salida.split("\n") if not linea.startswith('time="'))
 
     async def _huella(self, app: AppConfig, tag: str) -> str | None:

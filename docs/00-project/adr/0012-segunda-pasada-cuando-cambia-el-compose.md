@@ -47,14 +47,14 @@ vuelta atrás falla se sigue con el `up`: las imágenes anteriores corrían hace
 | `config`, porque el Compose nuevo no es válido | Vuelta atrás |
 
 **La configuración no sale de la memoria.** `docker compose config` trae los secretos del `.env` ya resueltos. La copia
-de la versión anterior viaja a Compose por la entrada estándar, no se escribe en disco y se olvida al terminar. Si
-`config` falla, tampoco se muestra su salida: Compose repite la línea que no entiende.
+de la versión anterior viaja a Compose por la entrada estándar, no se escribe en disco y se olvida al terminar; si queda a
+medias, se conserva hasta el despliegue siguiente. Si `config` falla, tampoco se muestra su salida: Compose repite la línea que no entiende.
 
 ## Alternativas consideradas
 
 | Opción | Pros | Contras |
 |---|---|---|
-| **Comparar y repetir dentro del despliegue (elegida)** | No depende de por dónde llegue el evento; arregla también la vuelta atrás; un solo aviso | Dos lecturas de la configuración por despliegue |
+| **Comparar y repetir dentro del despliegue (elegida)** | No depende de por dónde llegue el evento; arregla también la vuelta atrás; un solo aviso | Tres lecturas de la configuración por despliegue |
 | Que el reconciliador distinga dos runs del mismo commit | Cambio pequeño | Rompe su invariante de no repetir lo decidido; no arregla la vuelta atrás |
 | Llevar los webhooks también a midgard | Recupera lo que había | Otra pieza de red; un webhook perdido vuelve a dejarlo a medias |
 | Volver atrás con el Compose de disco y dos pasadas | No guarda nada | Un servicio nuevo que no arranca bloquea también la vuelta atrás (reproducido en la revisión) |
@@ -66,7 +66,8 @@ de la versión anterior viaja a Compose por la entrada estándar, no se escribe 
 - Positivas: se puede volver aunque el Compose nuevo no sea válido o traiga un servicio que no arranca.
 - Negativas: si el receptor se reinicia con un despliegue a medias, pierde la copia. La vuelta atrás usa entonces el
   Compose de disco, y no puede completarse si ese Compose no arranca con la versión anterior. Se avisa de que no se pudo.
-- Límite: la copia sale del Compose que había en disco al empezar. Si no era el que corría, se vuelve al de disco.
+- Límite: la copia sale del Compose que había en disco al empezar. Si el receptor murió a mitad de un despliegue, ese ya
+  es el nuevo: se vuelve a la versión anterior, pero un servicio añadido sigue corriendo hasta el despliegue siguiente.
 - Límite: si ningún servicio espera a la tarea que cambia el Compose (`service_completed_successfully`), `up -d` puede
   volver antes de que el fichero cambie, y la comparación no lo ve.
 - Límite: con `services:` en el inventario, `pull` no baja los servicios que no estén en la lista. Los baja el `up`, y un
