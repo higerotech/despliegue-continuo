@@ -167,6 +167,7 @@ components:
                   motivo: { type: string }
                   sha:    { type: [string, "null"] }
                   run_id: { type: [integer, "null"] }
+                  intento: { type: integer, description: Si repite una descarga fallida; 0 si no }
             errores:
               type: object
               description: Por "repo@rama", el error de la ultima consulta
@@ -178,6 +179,8 @@ components:
         tag:         { type: string }
         ok:          { type: boolean }
         rolled_back: { type: boolean }
+        pull_failed: { type: boolean, description: No se pudo descargar; no se toco nada }
+        will_retry:  { type: boolean, description: El reconciliador lo repetira }
         started_at:  { type: string, format: date-time }
         seconds:     { type: number }
         error:       { type: string }

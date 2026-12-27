@@ -27,6 +27,14 @@ Gate 3 → `0.4.0`, Gate 4 → `0.5.0`, Gate 5 → `1.0.0`.
 
 ### Corregido
 
+- **Un corte de red al descargar las imágenes dejaba una release sin desplegar** (HIG-329,
+  ADR-0011). El `pull` se intentaba una vez y el reconciliador no repite un commit ya intentado,
+  así que un corte de segundos obligaba a desplegar a mano. Ahora el `pull` se repite a los 10 y a
+  los 30 s, y si no basta el reconciliador vuelve a desplegar, hasta 5 veces. Un fallo de descarga
+  ya no intenta un rollback, porque no llegó a tocar nada, y el aviso lo dice en vez de alarmar
+  con una caída. Se avisa en el primer fallo y al rendirse. El histórico y `/status` llevan
+  `pull_failed` y `will_retry`. Los fallos de arranque y de healthcheck se comportan igual.
+
 - **El reconciliador no veía los builds de un monorepo con workflows programados** (ADR-0011).
   Pedía los 100 últimos runs correctos de la rama del repo entero. En `ves-market-watch` esos
   100 eran del sondeo externo (cada 15 min) y del E2E, así que las 6 apps de midgard salían

@@ -41,6 +41,16 @@ class AppConfig:
         return self.project_dir / self.compose_file
 
 
+def reconciliable(app: AppConfig) -> bool:
+    """Solo apps que esperan un workflow con nombre (ADR-0011).
+
+    Una app `push` no tiene run que consultar, y una `workflow_run` sin
+    `workflow` aceptaria cualquier workflow correcto del repo: reconciliarla
+    desplegaria con el primero que pasara, sea o no un build.
+    """
+    return app.event == "workflow_run" and bool(app.workflow)
+
+
 @dataclass(frozen=True)
 class Settings:
     """Ajustes del proceso receptor. Todo viene del entorno."""
