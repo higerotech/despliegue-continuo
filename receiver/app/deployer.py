@@ -42,8 +42,8 @@ class DeployResult:
     seconds: float = 0.0
     steps: list[Step] = field(default_factory=list)
     error: str = ""
-    # Fallo al DESCARGAR: no se toco ningun contenedor y sigue la version
-    # anterior. Es el unico fallo que se puede repetir sin riesgo de bucle.
+    # Fallo al DESCARGAR: sigue la version anterior o, con partial_tag, la que
+    # diga. Es el unico fallo que se puede repetir sin riesgo de bucle.
     pull_failed: bool = False
     pull_attempt: int = 0
     will_retry: bool = False
@@ -52,6 +52,8 @@ class DeployResult:
     # Version que ya corre sin los cambios de su Compose, porque no se pudieron
     # descargar. No esta en el estado: el despliegue sigue sin terminar.
     partial_tag: str | None = None
+    # La descarga fallo porque el Compose del servidor no se puede leer.
+    compose_unreadable: bool = False
 
     def as_dict(self) -> dict:
         return {
@@ -68,6 +70,7 @@ class DeployResult:
             "will_retry": self.will_retry,
             "compose_reapplied": self.compose_reapplied,
             "partial_tag": self.partial_tag,
+            "compose_unreadable": self.compose_unreadable,
             "steps": [
                 {"name": s.name, "ok": s.ok, "seconds": round(s.seconds, 2), "detail": s.detail}
                 for s in self.steps
@@ -99,12 +102,12 @@ class CommandError(RuntimeError):
 
 
 class ComposeInvalido(RuntimeError):
-    """El Compose que dejo el despliegue no se puede leer."""
+    """El Compose que hay en disco no se puede leer."""
 
-    def __init__(self) -> None:
+    def __init__(self, cuando: str) -> None:
         # Sin la salida del comando: Compose repite la linea que no entiende, y
         # puede llevar un secreto.
-        super().__init__("docker compose config no pudo leer el Compose tras el despliegue (salida omitida)")
+        super().__init__(f"docker compose no puede leer el Compose {cuando} (salida omitida)")
 
 
 def _now() -> str:
@@ -120,6 +123,9 @@ class Deployer:
 
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
+        # Por app, la version anterior y su Compose resuelto. Lleva secretos: solo
+        # en memoria, y solo mientras el despliegue no termina.
+        self._anteriores: dict[str, tuple[str, str | None]] = {}
         settings.state_dir.mkdir(parents=True, exist_ok=True)
         settings.log_dir.mkdir(parents=True, exist_ok=True)
 
@@ -151,8 +157,11 @@ class Deployer:
 
     # -------------------------------------------------------------- comandos
 
-    async def _run(self, app: AppConfig, args: list[str], tag: str) -> str:
+    async def _run(self, app: AppConfig, args: list[str], tag: str, entrada: str | None = None) -> str:
         """Ejecuta un comando en el directorio de la app con IMAGE_TAG inyectado.
+
+        `entrada` llega por la entrada estandar: puede llevar secretos, y en un
+        argumento se verian con `ps`.
 
         Se usa exec (lista de argumentos, sin shell) para que nada de lo que
         llega en el webhook pueda convertirse en un comando.
@@ -172,11 +181,15 @@ class Deployer:
             *args,
             cwd=str(app.project_dir),
             env=env,
+            stdin=None if entrada is None else asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
         )
         try:
-            stdout, _ = await asyncio.wait_for(process.communicate(), timeout=app.command_timeout)
+            stdout, _ = await asyncio.wait_for(
+                process.communicate(None if entrada is None else entrada.encode("utf-8")),
+                timeout=app.command_timeout,
+            )
         except asyncio.TimeoutError:
             process.kill()
             await process.wait()
@@ -216,21 +229,24 @@ class Deployer:
 
     # ------------------------------------------- un Compose que se cambia solo
 
-    async def _huella(self, app: AppConfig, tag: str) -> str | None:
-        """Resumen de la configuracion efectiva del Compose; None si no se puede leer.
+    async def _configuracion(self, app: AppConfig, tag: str) -> str | None:
+        """La configuracion efectiva del Compose; None si no se puede leer.
 
-        La configuracion lleva los secretos del `.env` ya resueltos: de aqui solo
-        sale el resumen, y del fallo, nada.
+        Lleva los secretos del `.env` ya resueltos: no sale de la memoria, y del
+        fallo tampoco se cuenta la salida.
         """
         try:
             salida = await self._run(app, self._compose(app, "config"), tag)
         except CommandError as exc:
             logger.warning("%s %s: docker compose config fallo con codigo %s", app.name, tag, exc.code)
             return None
-        # `_run` junta stderr, y los avisos de Compose llevan la hora: dos lecturas
-        # del mismo fichero no coincidirian nunca.
-        lineas = [linea for linea in salida.splitlines() if not linea.startswith('time="')]
-        return hashlib.sha256("\n".join(lineas).encode("utf-8")).hexdigest()
+        # `_run` junta stderr, y los avisos de Compose cambian de hora y de orden
+        # en cada lectura del mismo fichero.
+        return "\n".join(linea for linea in salida.split("\n") if not linea.startswith('time="'))
+
+    async def _huella(self, app: AppConfig, tag: str) -> str | None:
+        texto = await self._configuracion(app, tag)
+        return None if texto is None else hashlib.sha256(texto.encode("utf-8")).hexdigest()
 
     async def _compose_cambio(self, app: AppConfig, tag: str, antes: str | None) -> bool:
         """Si el `up` que acaba de terminar dejo en disco otro Compose (HIG-330).
@@ -242,8 +258,31 @@ class Deployer:
         """
         despues = await self._huella(app, tag)
         if despues is None:
-            raise ComposeInvalido
+            raise ComposeInvalido("que dejo el despliegue")
         return despues != antes
+
+    async def _guardar_anterior(self, app: AppConfig, previous_tag: str, a_medias: str | None) -> None:
+        """Guarda con que Compose corre la version anterior, para poder volver.
+
+        Despues ya no se puede: el despliegue lo cambia en disco. En un
+        despliegue a medias ya lo cambio, y vale lo que guardo el primer intento.
+        """
+        if a_medias is None:
+            texto = await self._configuracion(app, previous_tag)
+            self._anteriores[app.name] = (previous_tag, texto)
+
+    async def _volver_con(self, app: AppConfig, tag: str, compose: str) -> None:
+        """Levanta `tag` con un Compose guardado en memoria, no con el de disco."""
+        base = [
+            "docker", "compose", "-f", "-",
+            "--project-directory", str(app.compose_path.parent), "-p", app.name,
+        ]
+        try:
+            await self._run(app, [*base, "pull", *app.services], tag, entrada=compose)
+        except CommandError as exc:
+            # Esas imagenes corrian hace un momento. `up` baja solo la que falte.
+            logger.warning("%s %s: el pull de la vuelta atras fallo con codigo %s", app.name, tag, exc.code)
+        await self._run(app, [*base, "up", "-d", "--remove-orphans"], tag, entrada=compose)
 
     # ----------------------------------------------------------- healthcheck
 
@@ -277,6 +316,7 @@ class Deployer:
             previous_tag=previous_tag, started_at=_now(),
         )
         started = time.monotonic()
+        puede_volver = bool(app.rollback and previous_tag and previous_tag != tag)
 
         async def step(name: str, coro) -> None:
             begin = time.monotonic()
@@ -293,11 +333,17 @@ class Deployer:
             if not app.compose_path.exists():
                 raise RuntimeError(f"no existe {app.compose_path}")
 
+            a_medias = self._a_medias(app)
+            if puede_volver:
+                await self._guardar_anterior(app, previous_tag, a_medias)
             antes = await self._huella(app, tag)
             try:
                 await step(f"descargar {tag}", self._pull_con_reintentos(app, tag))
             except CommandError:
-                self._marcar_descarga_fallida(app, result, self._a_medias(app))
+                self._marcar_descarga_fallida(app, result, a_medias)
+                if antes is None:
+                    result.compose_unreadable = True
+                    raise ComposeInvalido("que hay en el servidor") from None
                 raise
 
             await step(f"desplegar {tag}", self._up(app, tag))
@@ -317,9 +363,11 @@ class Deployer:
             result.error = self._describe(exc)
             # Sin descarga no hay a donde volver: sigue la version anterior o, si
             # fallo la segunda pasada, la nueva, que esta sana (partial_tag).
-            if not result.pull_failed and app.rollback and previous_tag and previous_tag != tag:
+            if not result.pull_failed and puede_volver:
                 result.rolled_back = await self._rollback(app, previous_tag, result)
 
+        if result.partial_tag is None:
+            self._anteriores.pop(app.name, None)
         result.seconds = time.monotonic() - started
         self._append_log(result)
         return result
@@ -356,17 +404,15 @@ class Deployer:
     async def _rollback(self, app: AppConfig, previous_tag: str, result: DeployResult) -> bool:
         begin = time.monotonic()
         name = f"rollback a {previous_tag}"
-        antes = await self._huella(app, previous_tag)
+        guardado_tag, compose = self._anteriores.get(app.name, (None, None))
         try:
-            await self._pull(app, previous_tag)
-            await self._up(app, previous_tag)
-            # La vuelta atras tambien lee el Compose antes de cambiarlo: sin esta
-            # pasada, la version anterior se quedaria con el Compose de la nueva.
-            if await self._compose_cambio(app, previous_tag, antes):
-                await self._pull(app, previous_tag)
-                await self._up(app, previous_tag)
+            if compose is not None and guardado_tag == previous_tag:
+                await self._volver_con(app, previous_tag, compose)
+            else:
+                compose = None
+                await self._volver_con_el_disco(app, previous_tag)
         except Exception as exc:
-            detalle = self._describe(exc, con_salida=antes is not None)
+            detalle = self._describe(exc, con_salida=compose is not None)
             result.steps.append(Step(name, False, time.monotonic() - begin, detalle))
             return False
         result.steps.append(
@@ -374,13 +420,26 @@ class Deployer:
         )
         return True
 
+    async def _volver_con_el_disco(self, app: AppConfig, tag: str) -> None:
+        """La vuelta atras sin Compose guardado: el receptor se reinicio a medias.
+
+        En disco esta el Compose nuevo. Si llega a arrancar, su tarea repone el
+        anterior y hace falta otra pasada para aplicarlo.
+        """
+        antes = await self._huella(app, tag)
+        await self._pull(app, tag)
+        await self._up(app, tag)
+        if await self._compose_cambio(app, tag, antes):
+            await self._pull(app, tag)
+            await self._up(app, tag)
+
     @staticmethod
     def _describe(exc: Exception, con_salida: bool = True) -> str:
         if isinstance(exc, CommandError):
             if not con_salida:
-                # Con un Compose que no se puede leer, el error de cualquier
-                # comando repite la linea que falla, y puede llevar un secreto.
-                return f"{exc}\n(salida omitida: el Compose no se puede leer)"
+                # El Compose de disco puede no ser valido: el error repetiria la
+                # linea que falla, y puede llevar un secreto.
+                return f"{exc}\n(salida omitida: puede llevar secretos)"
             return f"{exc}\n{_tail(exc.output)}"
         return f"{type(exc).__name__}: {exc}"
 
@@ -397,7 +456,8 @@ class Deployer:
         El reconciliador (ADR-0011) no toca nada de esta lista: un fallo con
         rollback ya se decidio y se aviso, y repetirlo cada ciclo seria un
         bucle de rollbacks. Un commit que solo ha fallado al descargarse sigue
-        abierto hasta MAX_DESCARGAS: no llego a tocar nada (HIG-329).
+        abierto hasta MAX_DESCARGAS (HIG-329), aunque ya corra sin los cambios
+        de su Compose (HIG-330).
         """
         intentos = self._intentos(app, last)
         return {
@@ -412,12 +472,19 @@ class Deployer:
     def _a_medias(self, app: AppConfig) -> str | None:
         """La version que dejo a medias el ultimo despliegue, si fue asi.
 
-        Cada descarga fallida arrastra el dato, asi que basta la ultima linea.
+        Cada descarga fallida arrastra el dato, asi que basta la ultima linea. Un
+        estado posterior a ella es una alineacion a mano, y manda.
         """
         try:
-            lineas = self._log_file(app.name).read_text(encoding="utf-8").splitlines()
-            return json.loads(lineas[-1]).get("partial_tag")
-        except (OSError, IndexError, json.JSONDecodeError, AttributeError):
+            ultima = json.loads(self._log_file(app.name).read_text(encoding="utf-8").splitlines()[-1])
+            a_medias = ultima.get("partial_tag")
+            alineado = self.read_state(app).get("updated_at")
+            if a_medias and alineado and (
+                datetime.fromisoformat(alineado) > datetime.fromisoformat(ultima["started_at"])
+            ):
+                return None
+            return a_medias
+        except (OSError, IndexError, KeyError, TypeError, ValueError, AttributeError):
             return None
 
     def _intentos(self, app: AppConfig, last: int) -> dict[str, Descargas | None]:

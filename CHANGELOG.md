@@ -29,11 +29,11 @@ Gate 3 → `0.4.0`, Gate 4 → `0.5.0`, Gate 5 → `1.0.0`.
 
 - **Un cambio en el Compose se quedaba sin aplicar hasta la versión siguiente** (HIG-330, ADR-0012). Si una tarea del
   propio Compose actualiza el repositorio, el `up` ya había leído el fichero anterior. Ahora el receptor compara la
-  configuración antes y después, y si cambió la aplica otra vez, una como máximo. La vuelta atrás hace lo mismo. Si la
-  segunda pasada no puede descargar, sigue la versión nueva y el reconciliador lo repite; si arranca mal, se vuelve a la
-  anterior. El histórico y `/status` llevan `compose_reapplied` y `partial_tag`. La configuración lleva secretos y no se
-  registra nunca.
-
+  configuración antes y después, y si cambió la aplica otra vez, una como máximo. Si la segunda pasada no puede
+  descargar, sigue la versión nueva y el reconciliador lo repite; si arranca mal, se vuelve a la anterior. El histórico y
+  `/status` llevan `compose_reapplied`, `partial_tag` y `compose_unreadable`.
+- **La vuelta atrás usaba el Compose de la versión que había fallado** (HIG-330, ADR-0012). Ahora usa la configuración
+  anterior, guardada en memoria antes de desplegar.
 - **Un corte de red al descargar las imágenes dejaba una release sin desplegar** (HIG-329,
   ADR-0011). El `pull` se intentaba una vez y el reconciliador no repite un commit ya intentado,
   así que un corte de segundos obligaba a desplegar a mano. Ahora el `pull` se repite a los 10 y a
@@ -144,6 +144,10 @@ Gate 3 → `0.4.0`, Gate 4 → `0.5.0`, Gate 5 → `1.0.0`.
   fallido no se comunica a GitHub ni a ningún sitio.
 - **DS-06**: decidir si `health_url` pasa a ser obligatoria en `config.load_apps`.
 - Política de retención de imágenes en GHCR.
+
+### Seguridad
+
+- El error de un despliegue ya no repite la línea de un Compose que no es válido, que podía llevar un secreto (HIG-330).
 
 ## [0.5.0] - 2026-08-30
 

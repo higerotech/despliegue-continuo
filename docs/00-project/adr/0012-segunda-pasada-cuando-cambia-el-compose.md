@@ -31,7 +31,11 @@ La vuelta atrás tenía el mismo defecto: la versión anterior se quedaba con el
 - Hay **una** segunda pasada como máximo. Si el Compose vuelve a cambiar, no se persigue.
 - El healthcheck va al final: la versión nueva puede necesitar su Compose para estar sana.
 - Vale para todas las apps. Con el mismo Compose no hay ningún `pull` ni `up` de más.
-- La vuelta atrás hace lo mismo con el Compose de la versión anterior.
+
+**Antes de desplegar, el receptor guarda en memoria la configuración con la que corre la versión anterior.** La vuelta
+atrás levanta esa copia con `docker compose -f -`, y no el Compose de disco, que ya es el nuevo. Con el de disco, un
+servicio nuevo que no arranca impediría también volver, y dejaría paradas las apps que funcionaban. Si el `pull` de la
+vuelta atrás falla se sigue con el `up`: las imágenes anteriores corrían hace un momento.
 
 **Si la segunda pasada falla:**
 
@@ -42,8 +46,9 @@ La vuelta atrás tenía el mismo defecto: la versión anterior se quedaba con el
 | El arranque o el healthcheck | Vuelta atrás |
 | `config`, porque el Compose nuevo no es válido | Vuelta atrás |
 
-**La configuración no sale del proceso.** `docker compose config` trae los secretos del `.env` ya resueltos. Solo se
-guarda el resumen, en memoria. Si `config` falla, tampoco se muestra su salida: Compose repite la línea que no entiende.
+**La configuración no sale de la memoria.** `docker compose config` trae los secretos del `.env` ya resueltos. La copia
+de la versión anterior viaja a Compose por la entrada estándar, no se escribe en disco y se olvida al terminar. Si
+`config` falla, tampoco se muestra su salida: Compose repite la línea que no entiende.
 
 ## Alternativas consideradas
 
@@ -52,15 +57,16 @@ guarda el resumen, en memoria. Si `config` falla, tampoco se muestra su salida: 
 | **Comparar y repetir dentro del despliegue (elegida)** | No depende de por dónde llegue el evento; arregla también la vuelta atrás; un solo aviso | Dos lecturas de la configuración por despliegue |
 | Que el reconciliador distinga dos runs del mismo commit | Cambio pequeño | Rompe su invariante de no repetir lo decidido; no arregla la vuelta atrás |
 | Llevar los webhooks también a midgard | Recupera lo que había | Otra pieza de red; un webhook perdido vuelve a dejarlo a medias |
+| Volver atrás con el Compose de disco y dos pasadas | No guarda nada | Un servicio nuevo que no arranca bloquea también la vuelta atrás (reproducido en la revisión) |
 | Actualizar el repositorio antes del `up` | Una sola pasada | El receptor tendría que conocer el repositorio de cada app |
 
 ## Consecuencias
 
 - Positivas: un cambio en el Compose entra con su versión. Los workflows no necesitan relanzarse.
-- Negativas, aceptadas el 2026-12-27: la vuelta atrás **no puede completarse** en dos casos, porque parte del Compose
-  nuevo, que es el que hay en disco. Sigue lo que esté corriendo y se avisa de que no se pudo revertir.
-  - La versión que falla añade un servicio con imagen propia: esa imagen no existe con el tag anterior.
-  - El Compose nuevo no es válido: ningún comando puede leerlo. Hay que reponer el fichero a mano (runbook).
+- Positivas: se puede volver aunque el Compose nuevo no sea válido o traiga un servicio que no arranca.
+- Negativas: si el receptor se reinicia con un despliegue a medias, pierde la copia. La vuelta atrás usa entonces el
+  Compose de disco, y no puede completarse si ese Compose no arranca con la versión anterior. Se avisa de que no se pudo.
+- Límite: la copia sale del Compose que había en disco al empezar. Si no era el que corría, se vuelve al de disco.
 - Límite: si ningún servicio espera a la tarea que cambia el Compose (`service_completed_successfully`), `up -d` puede
   volver antes de que el fichero cambie, y la comparación no lo ve.
 - Límite: con `services:` en el inventario, `pull` no baja los servicios que no estén en la lista. Los baja el `up`, y un

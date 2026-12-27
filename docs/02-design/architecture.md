@@ -247,6 +247,7 @@ classDiagram
         +bool will_retry
         +bool compose_reapplied
         +str partial_tag
+        +bool compose_unreadable
         +float seconds
         +str error
         +as_dict() dict

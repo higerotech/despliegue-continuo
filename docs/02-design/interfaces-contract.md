@@ -183,6 +183,7 @@ components:
         will_retry:  { type: boolean, description: El reconciliador lo repetira }
         compose_reapplied: { type: boolean, description: El despliegue cambio su Compose y se aplico otra vez }
         partial_tag: { type: string, nullable: true, description: Version que ya corre sin los cambios de su Compose }
+        compose_unreadable: { type: boolean, description: No se descargo porque el Compose del servidor no es valido }
         started_at:  { type: string, format: date-time }
         seconds:     { type: number }
         error:       { type: string }

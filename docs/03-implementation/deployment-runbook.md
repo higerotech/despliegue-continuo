@@ -142,8 +142,8 @@ ADR-0011. GitHub marca como fallida una entrega que no recibió respuesta en 10 
 vuelve a enviar**. El reconciliador consulta cada `RECONCILE_INTERVAL` segundos el último run
 correcto del workflow de cada app y encola lo que falte. Nunca repite un commit que ya figure
 en `/var/log/cd-receiver/<app>.jsonl`, ni pisa una alineación a mano posterior al run. La
-excepción es un commit que solo ha fallado al descargarse (`pull_failed: true`): no tocó nada, y
-se repite hasta 5 veces.
+excepción es un commit que solo ha fallado al descargarse (`pull_failed: true`), que se repite
+hasta 5 veces.
 
 **Activación, en dos pasos.** Primero observar, después actuar:
 
@@ -181,6 +181,14 @@ incluido, sale en `errores` como `HTTP 404`.
 
 **Rollback manual con el reconciliador activo.** Basta con el procedimiento de siempre: el
 commit que se retira ya figura en el histórico, así que el reconciliador no lo vuelve a poner.
+La excepción es un despliegue a medias (`partial_tag` con `will_retry: true`): lo repondría en el
+ciclo siguiente. En ese caso, anota también la alineación en el estado, que es más reciente y manda:
+
+```bash
+f=/var/lib/cd-receiver/mi-api.json
+sudo jq --arg t "$(date -u +%Y-%m-%dT%H:%M:%S+00:00)" '.updated_at=$t' "$f" | sudo tee "$f.tmp" >/dev/null \
+  && sudo chown --reference="$f" "$f.tmp" && sudo mv "$f.tmp" "$f"
+```
 
 ## Avisos de despliegue
 
@@ -237,7 +245,8 @@ curl -s http://127.0.0.1:9000/status | jq '.history[0]'
 | `Cannot connect to the Docker daemon` | El socket-proxy no está en pie | `docker compose -f /srv/infra/socket-proxy/docker-compose.yml up -d` |
 | `no existe <ruta>/docker-compose.yml` | `project_dir` mal declarado | Corregir `apps.yml` y recargar |
 | Error de red o de token al hacer `pull` (`pull_failed: true`) | Corte de la WAN o del registro | Ninguna si `will_retry: true`: se repite solo. Si es `false`, desplegar a mano cuando vuelva la red |
-| `docker compose config no pudo leer el Compose` | La versión nueva trajo un Compose que no es válido. Mientras siga en disco falla cualquier despliegue de la app, también la vuelta atrás | Reponer el fichero a mano desde el commit anterior y desplegar una versión corregida |
+| `docker compose no puede leer el Compose que dejo el despliegue` | La versión nueva trajo un Compose que no es válido | Ninguna urgente si `rolled_back: true`. Corregirlo en el repositorio de la app |
+| `docker compose no puede leer el Compose que hay en el servidor` (`compose_unreadable: true`) | El fichero de disco no es válido, y ningún despliegue puede empezar | `docker compose config -q` en la carpeta de la app dice qué línea falla. Reponer el fichero a mano |
 | `timeout tras 600s` | `pull` muy lento o imagen enorme | Subir `command_timeout` en la app |
 
 Si `rolled_back: true`, el servicio **ya está restaurado** en la versión anterior; el arreglo
@@ -254,7 +263,11 @@ cd /srv/apps/mi-api
 IMAGE_TAG=sha-1a2b3c4 docker compose up -d
 ```
 
-El tag anterior está en `/var/lib/cd-receiver/mi-api.json` (`previous_tag`).
+El tag anterior está en `/var/lib/cd-receiver/mi-api.json` (`previous_tag`). Si el último
+despliegue quedó a medias (`partial_tag`), la versión buena es `current_tag`.
+
+Si la app actualiza su propio Compose, ejecuta el comando **dos veces**: la primera repone el
+fichero anterior y la segunda lo aplica (ADR-0012).
 
 ### Rotación del secreto del webhook
 
