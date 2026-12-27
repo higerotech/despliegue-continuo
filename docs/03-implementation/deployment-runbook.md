@@ -237,10 +237,12 @@ curl -s http://127.0.0.1:9000/status | jq '.history[0]'
 | `Cannot connect to the Docker daemon` | El socket-proxy no está en pie | `docker compose -f /srv/infra/socket-proxy/docker-compose.yml up -d` |
 | `no existe <ruta>/docker-compose.yml` | `project_dir` mal declarado | Corregir `apps.yml` y recargar |
 | Error de red o de token al hacer `pull` (`pull_failed: true`) | Corte de la WAN o del registro | Ninguna si `will_retry: true`: se repite solo. Si es `false`, desplegar a mano cuando vuelva la red |
+| `docker compose config no pudo leer el Compose` | La versión nueva trajo un Compose que no es válido. Mientras siga en disco falla cualquier despliegue de la app, también la vuelta atrás | Reponer el fichero a mano desde el commit anterior y desplegar una versión corregida |
 | `timeout tras 600s` | `pull` muy lento o imagen enorme | Subir `command_timeout` en la app |
 
 Si `rolled_back: true`, el servicio **ya está restaurado** en la versión anterior; el arreglo
-no es urgente. Si `pull_failed: true`, no se tocó nada y sigue la versión anterior. En los demás
+no es urgente. Si `pull_failed: true`, sigue la versión anterior o, si `partial_tag` trae una versión, corre esa, sana
+pero sin los cambios de su Compose (ADR-0012). En los demás
 casos con `rolled_back: false` y `ok: false`, el servicio puede estar caído.
 
 ## Procedimientos

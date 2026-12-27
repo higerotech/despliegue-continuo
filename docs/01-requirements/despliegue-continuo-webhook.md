@@ -87,6 +87,7 @@ correcto que ocurra, pero significa que algo salió mal.*
 | **RF07** | El inventario se recarga sin reiniciar el servicio ni interrumpir despliegues en curso | Verificado en humo: `POST /reload` → `{"status":"reloaded"}` |
 | **RF08** | El operador puede consultar qué versión corre, qué hay en cola y el histórico reciente | Verificado en humo: `GET /status` |
 | **RF09** | Un build correcto cuyo webhook no llegó se despliega igualmente, sin repetir nunca un commit que el receptor ya intentó (ADR-0011) | `test_reconcile.py::TestPlanificar` (una prueba por regla) |
+| **RF10** | Si un despliegue cambia el Compose de la app, los contenedores acaban corriendo con el nuevo sin esperar a la versión siguiente (ADR-0012) | `test_compose_nuevo_e2e.py` (contra Docker real) y `test_compose_nuevo.py` (una clase por regla) |
 
 ## Requisitos no funcionales
 

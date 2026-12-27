@@ -71,7 +71,12 @@ class Notificador:
                 f"en {resultado.seconds:.1f}s"
             )
         if resultado.pull_failed:
-            sigue = f"Sigue {resultado.previous_tag}." if resultado.previous_tag else "No se cambio nada."
+            if resultado.partial_tag:
+                sigue = f"Ya corre {resultado.partial_tag}, pero sin los cambios de su Compose."
+            elif resultado.previous_tag:
+                sigue = f"Sigue {resultado.previous_tag}."
+            else:
+                sigue = "No se cambio nada."
             if resultado.will_retry:
                 return (
                     f"⚠️ {resultado.app}: no se pudieron descargar las imagenes de {resultado.tag}. "
@@ -109,6 +114,7 @@ class Notificador:
             "rolled_back": resultado.rolled_back,
             "pull_failed": resultado.pull_failed,
             "will_retry": resultado.will_retry,
+            "partial_tag": resultado.partial_tag,
             "seconds": round(resultado.seconds, 2),
             "error": resultado.error[:_MAX_ERROR],
             "delivery_id": delivery_id,

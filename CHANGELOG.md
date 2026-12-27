@@ -27,6 +27,13 @@ Gate 3 → `0.4.0`, Gate 4 → `0.5.0`, Gate 5 → `1.0.0`.
 
 ### Corregido
 
+- **Un cambio en el Compose se quedaba sin aplicar hasta la versión siguiente** (HIG-330, ADR-0012). Si una tarea del
+  propio Compose actualiza el repositorio, el `up` ya había leído el fichero anterior. Ahora el receptor compara la
+  configuración antes y después, y si cambió la aplica otra vez, una como máximo. La vuelta atrás hace lo mismo. Si la
+  segunda pasada no puede descargar, sigue la versión nueva y el reconciliador lo repite; si arranca mal, se vuelve a la
+  anterior. El histórico y `/status` llevan `compose_reapplied` y `partial_tag`. La configuración lleva secretos y no se
+  registra nunca.
+
 - **Un corte de red al descargar las imágenes dejaba una release sin desplegar** (HIG-329,
   ADR-0011). El `pull` se intentaba una vez y el reconciliador no repite un commit ya intentado,
   así que un corte de segundos obligaba a desplegar a mano. Ahora el `pull` se repite a los 10 y a
