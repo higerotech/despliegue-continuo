@@ -176,8 +176,12 @@ stateDiagram-v2
     end note
 
     Desplegando --> Verificando: pull y up correctos
+    Desplegando --> Reaplicando: el up cambio el Compose
     Desplegando --> SinDescargar: el pull falla 3 veces
     Desplegando --> Fallido: error de arranque
+    Reaplicando --> Verificando: segundo pull y up correctos
+    Reaplicando --> SinDescargar: el pull falla y lo que corre esta sano
+    Reaplicando --> Fallido: error de arranque o Compose no valido
     SinDescargar --> Encolado: el reconciliador lo repite, hasta 5 veces
     SinDescargar --> Detenido: maximo agotado o sin reconciliador
 
@@ -198,7 +202,8 @@ stateDiagram-v2
 ```
 
 *Eje comportamiento — fase 02-design. `Detenido` es el único estado que exige a una persona. En
-`SinDescargar` no se ha tocado ningún contenedor y sigue la versión anterior (ADR-0011).*
+`SinDescargar` sigue la versión anterior (ADR-0011) o, si se llega desde `Reaplicando`, la nueva sin
+los cambios de su Compose (ADR-0012).*
 
 ## Modelo de datos del dominio
 
@@ -240,6 +245,9 @@ classDiagram
         +bool rolled_back
         +bool pull_failed
         +bool will_retry
+        +bool compose_reapplied
+        +str partial_tag
+        +bool compose_unreadable
         +float seconds
         +str error
         +as_dict() dict
@@ -283,6 +291,7 @@ del resto: si GitHub cambia el payload, solo `events.py` se toca.*
 | Avisar del resultado por un webhook genérico | [ADR-0009](../00-project/adr/0009-aviso-de-despliegues-por-webhook-generico.md) |
 | Varias apps por repositorio; el workflow elige | [ADR-0010](../00-project/adr/0010-varias-apps-por-repositorio.md) |
 | Reconciliador de entregas perdidas | [ADR-0011](../00-project/adr/0011-reconciliador-de-entregas-perdidas.md) |
+| Segunda pasada cuando cambia el Compose | [ADR-0012](../00-project/adr/0012-segunda-pasada-cuando-cambia-el-compose.md) |
 
 ## Límites conocidos de la arquitectura
 

@@ -179,8 +179,11 @@ components:
         tag:         { type: string }
         ok:          { type: boolean }
         rolled_back: { type: boolean }
-        pull_failed: { type: boolean, description: No se pudo descargar; no se toco nada }
+        pull_failed: { type: boolean, description: No se pudo descargar; sigue lo que corria }
         will_retry:  { type: boolean, description: El reconciliador lo repetira }
+        compose_reapplied: { type: boolean, description: El despliegue cambio su Compose y se aplico otra vez }
+        partial_tag: { type: string, nullable: true, description: Version que ya corre sin los cambios de su Compose }
+        compose_unreadable: { type: boolean, description: No se descargo porque el Compose del servidor no es valido }
         started_at:  { type: string, format: date-time }
         seconds:     { type: number }
         error:       { type: string }

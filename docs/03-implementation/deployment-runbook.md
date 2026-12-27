@@ -142,8 +142,8 @@ ADR-0011. GitHub marca como fallida una entrega que no recibió respuesta en 10 
 vuelve a enviar**. El reconciliador consulta cada `RECONCILE_INTERVAL` segundos el último run
 correcto del workflow de cada app y encola lo que falte. Nunca repite un commit que ya figure
 en `/var/log/cd-receiver/<app>.jsonl`, ni pisa una alineación a mano posterior al run. La
-excepción es un commit que solo ha fallado al descargarse (`pull_failed: true`): no tocó nada, y
-se repite hasta 5 veces.
+excepción es un commit que solo ha fallado al descargarse (`pull_failed: true`), que se repite
+hasta 5 veces.
 
 **Activación, en dos pasos.** Primero observar, después actuar:
 
@@ -181,6 +181,22 @@ incluido, sale en `errores` como `HTTP 404`.
 
 **Rollback manual con el reconciliador activo.** Basta con el procedimiento de siempre: el
 commit que se retira ya figura en el histórico, así que el reconciliador no lo vuelve a poner.
+La excepción es un despliegue a medias (`partial_tag` con `will_retry: true`): lo repondría en el
+ciclo siguiente. En ese caso, anota también la alineación en el estado, que es más reciente y manda:
+
+```bash
+sudo python3 - /var/lib/cd-receiver/mi-api.json <<'PY'
+import datetime, json, os, shutil, sys
+f = sys.argv[1]
+estado = json.load(open(f))
+estado["updated_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
+json.dump(estado, open(f + ".nuevo", "w"), indent=2)
+dueno = os.stat(f)
+os.chown(f + ".nuevo", dueno.st_uid, dueno.st_gid)
+shutil.copymode(f, f + ".nuevo")
+os.replace(f + ".nuevo", f)
+PY
+```
 
 ## Avisos de despliegue
 
@@ -237,10 +253,13 @@ curl -s http://127.0.0.1:9000/status | jq '.history[0]'
 | `Cannot connect to the Docker daemon` | El socket-proxy no está en pie | `docker compose -f /srv/infra/socket-proxy/docker-compose.yml up -d` |
 | `no existe <ruta>/docker-compose.yml` | `project_dir` mal declarado | Corregir `apps.yml` y recargar |
 | Error de red o de token al hacer `pull` (`pull_failed: true`) | Corte de la WAN o del registro | Ninguna si `will_retry: true`: se repite solo. Si es `false`, desplegar a mano cuando vuelva la red |
+| `docker compose no puede leer el Compose que dejo el despliegue` | La versión nueva trajo un Compose que no es válido | Ninguna urgente si `rolled_back: true`. Corregirlo en el repositorio de la app |
+| `docker compose no puede leer el Compose que hay en el servidor` (`compose_unreadable: true`) | El fichero de disco no es válido, y ningún despliegue puede empezar | `IMAGE_TAG=x docker compose -f <compose_file> config -q`, en el `project_dir` de la app, dice qué línea falla; su salida puede mostrar un secreto. Reponer el fichero a mano |
 | `timeout tras 600s` | `pull` muy lento o imagen enorme | Subir `command_timeout` en la app |
 
 Si `rolled_back: true`, el servicio **ya está restaurado** en la versión anterior; el arreglo
-no es urgente. Si `pull_failed: true`, no se tocó nada y sigue la versión anterior. En los demás
+no es urgente. Si `pull_failed: true`, sigue la versión anterior o, si `partial_tag` trae una versión, corre esa, sana
+pero sin los cambios de su Compose (ADR-0012). En los demás
 casos con `rolled_back: false` y `ok: false`, el servicio puede estar caído.
 
 ## Procedimientos
@@ -252,7 +271,16 @@ cd /srv/apps/mi-api
 IMAGE_TAG=sha-1a2b3c4 docker compose up -d
 ```
 
-El tag anterior está en `/var/lib/cd-receiver/mi-api.json` (`previous_tag`).
+El tag anterior está en `/var/lib/cd-receiver/mi-api.json` (`previous_tag`). Si el último
+despliegue quedó a medias (`partial_tag`), la versión buena es `current_tag`.
+
+Si la app actualiza su propio Compose (ADR-0012), repón antes el repositorio al commit de esa
+versión y usa el `compose_file` del inventario. Si no, el fichero de disco sigue siendo el nuevo:
+
+```bash
+cd /srv/apps/mi-api && git checkout <commit de la versión anterior>
+IMAGE_TAG=sha-1a2b3c4 docker compose -p mi-api -f <compose_file> up -d --remove-orphans
+```
 
 ### Rotación del secreto del webhook
 

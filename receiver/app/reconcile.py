@@ -11,8 +11,7 @@ del workflow de cada app y se compara con lo que corre. La invariante es una
 sola: **solo se recupera lo que el receptor no vio; nunca se repite una
 decision ya tomada.** Un despliegue que fallo y volvio atras, una alineacion a
 mano o un despliegue en cola se respetan tal cual. Un fallo al descargar las
-imagenes no es una decision: no llego a tocar nada, y se repite hasta un maximo
-(HIG-329).
+imagenes no es una decision: se repite hasta un maximo (HIG-329).
 """
 
 from __future__ import annotations
