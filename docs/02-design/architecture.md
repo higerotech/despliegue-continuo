@@ -176,7 +176,10 @@ stateDiagram-v2
     end note
 
     Desplegando --> Verificando: pull y up correctos
-    Desplegando --> Fallido: error de pull o de arranque
+    Desplegando --> SinDescargar: el pull falla 3 veces
+    Desplegando --> Fallido: error de arranque
+    SinDescargar --> Encolado: el reconciliador lo repite, hasta 5 veces
+    SinDescargar --> Detenido: maximo agotado o sin reconciliador
 
     Verificando --> Vivo: health_url responde < 400
     Verificando --> Fallido: se agota health_timeout
@@ -194,7 +197,8 @@ stateDiagram-v2
     Ignorado --> [*]
 ```
 
-*Eje comportamiento — fase 02-design. `Detenido` es el único estado que exige a una persona.*
+*Eje comportamiento — fase 02-design. `Detenido` es el único estado que exige a una persona. En
+`SinDescargar` no se ha tocado ningún contenedor y sigue la versión anterior (ADR-0011).*
 
 ## Modelo de datos del dominio
 
@@ -234,6 +238,8 @@ classDiagram
         +str tag
         +bool ok
         +bool rolled_back
+        +bool pull_failed
+        +bool will_retry
         +float seconds
         +str error
         +as_dict() dict

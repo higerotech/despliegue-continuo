@@ -4,7 +4,7 @@
 * **Fecha:** 2026-10-23
 * **Decisores:** Jeremi Alcala
 * **Fase AI-DLC:** 02-design
-* **Versión:** 1.0.0
+* **Versión:** 1.1.0
 * **ID:** ADR-0011
 * **Supersede / Superseded-by:** complementa a ADR-0002 (el webhook sigue siendo el disparador) y a ADR-0008 (la cola)
 * **Controles OWASP afectados:** A04 (diseño inseguro), A08 (integridad de software y datos), A09 (registro y monitorización)
@@ -45,9 +45,10 @@ encaja:
    `pull_request` y los runs de forks. El reconciliador nunca acepta algo que el webhook habría
    rechazado.
 2. Si ya corre `tag_for(sha)` → **al día**.
-3. Si el sha aparece en el histórico `/var/log/cd-receiver/<app>.jsonl`, con cualquier
-   resultado → **no se toca**. Un fallo con rollback ya se decidió y se avisó: reintentarlo en
-   cada ciclo sería un bucle de rollbacks.
+3. Si el sha aparece en el histórico `/var/log/cd-receiver/<app>.jsonl` → **no se toca**. Un
+   fallo con rollback ya se decidió y se avisó: reintentarlo en cada ciclo sería un bucle de
+   rollbacks. **Excepción (HIG-329, ver abajo):** si solo ha fallado al descargarse, se repite
+   hasta 5 veces.
 4. Si el sha está en cola o en curso → no se toca.
 5. Si el estado de la app (`updated_at`) es **posterior** al final del run → no se toca. Alguien
    desplegó o alineó a mano después del evento, y esa decisión es más reciente.
@@ -56,6 +57,27 @@ encaja:
 7. En cualquier otro caso → **se encola**, con `delivery_id = reconciliacion-run-<id>`, que deja
    constancia en el histórico de que lo recuperó el reconciliador. Se registra un `WARNING`
    «entrega perdida».
+
+**Un fallo de descarga no es una decisión (2026-12-27, HIG-329).** La regla 3 trataba igual
+todos los fallos. Ese día un corte de segundos de la única WAN en pie tumbó el
+`docker compose pull` de una release de Yggdrasil: no se tocó ningún contenedor, pero el commit
+quedó como intentado y nada lo repitió. Relanzar el build tampoco servía. Desde entonces:
+
+- El `pull` se repite dentro del mismo despliegue, a los 10 y a los 30 s. Si lo que falla es
+  `command_timeout`, no: bloquearía la cola de la app otro tanto.
+- Si se agota, el despliegue se anota con `pull_failed: true`, **sin rollback**, porque los
+  contenedores siguen en la versión anterior.
+- El reconciliador lo repite en sus siguientes ciclos, con
+  `delivery_id = reintento-<n>-run-<id>`, hasta 5 despliegues en total. Después queda cerrado.
+  La regla 5 se compara aquí con la hora del fallo y no con la del run: la versión anterior pudo
+  terminar de desplegarse después del run.
+- Se avisa en el primer fallo y al rendirse. Avisar solo al final callaría una pérdida si el
+  reconciliador dejara de poder consultar GitHub entre medias.
+- Un fallo al arrancar o en el healthcheck sigue igual: rollback y no se repite. Las líneas del
+  histórico sin `pull_failed` también cuentan como decididas.
+
+Un tag que no existe (`manifest unknown`) también se repite 5 veces: distinguirlo exigiría
+interpretar el texto de error de Docker, y el coste es solo tiempo.
 
 **Opt-in y con modo observar.** `RECONCILE_INTERVAL=0` (el defecto) lo desactiva, igual que
 `NOTIFY_URL` vacía desactiva los avisos: el receptor sigue funcionando sin depender de un
@@ -115,6 +137,9 @@ por repo). Sin entrar al journal, el operador ve por qué una app no se recuper�
   del run ni lo recién terminado. Descarta otro workflow, una build fallida, otra rama, un
   `pull_request` o un fork. En un monorepo, cada app toma su run. Un 404, una red caída o un
   ciclo que revienta no rompen nada. El token no aparece en `/status`.
+- `tests/test_deployer.py::TestDescarga`, `tests/test_reconcile.py::TestRepetirDescarga` y
+  `tests/test_notify.py::TestFalloDeDescarga`: la repetición de una descarga fallida, su máximo y
+  sus avisos.
 - `tests/test_admin.py::TestReconciliacionEnStatus`: `/status` publica el estado del
   reconciliador, que arranca y se apaga con el servicio.
 - Simulación con los datos reales de midgard y de GitHub del 2026-10-23: con el estado

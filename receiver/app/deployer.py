@@ -4,15 +4,19 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import NamedTuple
 
 import httpx
 
-from .config import AppConfig, Settings
+from .config import AppConfig, Settings, reconciliable
+
+logger = logging.getLogger("cd.deployer")
 
 
 @dataclass
@@ -37,6 +41,11 @@ class DeployResult:
     seconds: float = 0.0
     steps: list[Step] = field(default_factory=list)
     error: str = ""
+    # Fallo al DESCARGAR: no se toco ningun contenedor y sigue la version
+    # anterior. Es el unico fallo que se puede repetir sin riesgo de bucle.
+    pull_failed: bool = False
+    pull_attempt: int = 0
+    will_retry: bool = False
 
     def as_dict(self) -> dict:
         return {
@@ -49,11 +58,28 @@ class DeployResult:
             "started_at": self.started_at,
             "seconds": round(self.seconds, 2),
             "error": self.error,
+            "pull_failed": self.pull_failed,
+            "will_retry": self.will_retry,
             "steps": [
                 {"name": s.name, "ok": s.ok, "seconds": round(s.seconds, 2), "detail": s.detail}
                 for s in self.steps
             ],
         }
+
+
+# HIG-329. Un corte de red de segundos no puede dejar una release sin desplegar.
+# Dentro de un despliegue se repite el `pull` tras estas esperas; si no basta, el
+# reconciliador vuelve a desplegar en sus siguientes ciclos, hasta este maximo.
+ESPERAS_PULL = (10.0, 30.0)
+MAX_DESCARGAS = 5
+_TIMEOUT = -1
+
+
+class Descargas(NamedTuple):
+    """Las descargas fallidas de un commit que aun no se ha llegado a desplegar."""
+
+    veces: int
+    ultima: str  # cuando empezo el ultimo intento, en ISO 8601
 
 
 class CommandError(RuntimeError):
@@ -138,7 +164,7 @@ class Deployer:
             process.kill()
             await process.wait()
             raise CommandError(
-                " ".join(args), -1, f"timeout tras {app.command_timeout}s"
+                " ".join(args), _TIMEOUT, f"timeout tras {app.command_timeout}s"
             ) from None
 
         output = (stdout or b"").decode("utf-8", errors="replace")
@@ -149,8 +175,26 @@ class Deployer:
     def _compose(self, app: AppConfig, *args: str) -> list[str]:
         return ["docker", "compose", "-f", str(app.compose_path), "-p", app.name, *args]
 
-    async def _bring_up(self, app: AppConfig, tag: str) -> None:
+    async def _esperar(self, segundos: float) -> None:
+        await asyncio.sleep(segundos)
+
+    async def _pull(self, app: AppConfig, tag: str) -> None:
         await self._run(app, self._compose(app, "pull", *app.services), tag)
+
+    async def _pull_con_reintentos(self, app: AppConfig, tag: str) -> None:
+        for espera in ESPERAS_PULL:
+            try:
+                return await self._pull(app, tag)
+            except CommandError as exc:
+                # Si agoto `command_timeout`, repetirlo aqui bloquearia la cola
+                # de la app otro tanto: eso se deja al reconciliador.
+                if exc.code == _TIMEOUT:
+                    raise
+                logger.warning("%s %s: el pull fallo, se repite en %.0f s", app.name, tag, espera)
+            await self._esperar(espera)
+        await self._pull(app, tag)
+
+    async def _up(self, app: AppConfig, tag: str) -> None:
         await self._run(app, self._compose(app, "up", "-d", "--remove-orphans"), tag)
 
     # ----------------------------------------------------------- healthcheck
@@ -201,7 +245,13 @@ class Deployer:
             if not app.compose_path.exists():
                 raise RuntimeError(f"no existe {app.compose_path}")
 
-            await step(f"desplegar {tag}", self._bring_up(app, tag))
+            try:
+                await step(f"descargar {tag}", self._pull_con_reintentos(app, tag))
+            except CommandError:
+                self._marcar_descarga_fallida(app, result)
+                raise
+
+            await step(f"desplegar {tag}", self._up(app, tag))
             await step("healthcheck", self._wait_healthy(app))
 
             result.ok = True
@@ -209,18 +259,32 @@ class Deployer:
 
         except Exception as exc:
             result.error = self._describe(exc)
-            if app.rollback and previous_tag and previous_tag != tag:
+            # Sin descarga no se toco nada: no hay a donde volver.
+            if not result.pull_failed and app.rollback and previous_tag and previous_tag != tag:
                 result.rolled_back = await self._rollback(app, previous_tag, result)
 
         result.seconds = time.monotonic() - started
         self._append_log(result)
         return result
 
+    def _marcar_descarga_fallida(self, app: AppConfig, result: DeployResult) -> None:
+        result.pull_failed = True
+        previas = self.failed_pulls(app).get(result.sha)
+        result.pull_attempt = (previas.veces if previas else 0) + 1
+        # Solo se promete repetir si el reconciliador esta actuando sobre esta app.
+        result.will_retry = (
+            result.pull_attempt < MAX_DESCARGAS
+            and self._settings.reconcile_interval > 0
+            and not self._settings.reconcile_dry_run
+            and reconciliable(app)
+        )
+
     async def _rollback(self, app: AppConfig, previous_tag: str, result: DeployResult) -> bool:
         begin = time.monotonic()
         name = f"rollback a {previous_tag}"
         try:
-            await self._bring_up(app, previous_tag)
+            await self._pull(app, previous_tag)
+            await self._up(app, previous_tag)
         except Exception as exc:
             result.steps.append(
                 Step(name, False, time.monotonic() - begin, self._describe(exc))
@@ -245,24 +309,47 @@ class Deployer:
             handle.write(json.dumps(result.as_dict(), ensure_ascii=False) + "\n")
 
     def attempted_shas(self, app: AppConfig, last: int = 500) -> set[str]:
-        """Commits que ya se intentaron desplegar, salieran bien o mal.
+        """Commits con el despliegue ya decidido, saliera bien o mal.
 
         El reconciliador (ADR-0011) no toca nada de esta lista: un fallo con
         rollback ya se decidio y se aviso, y repetirlo cada ciclo seria un
-        bucle de rollbacks. Se lee del historico en disco, no de la memoria,
-        porque tiene que sobrevivir a los reinicios del servicio.
+        bucle de rollbacks. Un commit que solo ha fallado al descargarse sigue
+        abierto hasta MAX_DESCARGAS: no llego a tocar nada (HIG-329).
+        """
+        intentos = self._intentos(app, last)
+        return {
+            sha for sha, descargas in intentos.items()
+            if descargas is None or descargas.veces >= MAX_DESCARGAS
+        }
+
+    def failed_pulls(self, app: AppConfig, last: int = 500) -> dict[str, Descargas]:
+        """Commits que solo han fallado al descargarse."""
+        return {sha: d for sha, d in self._intentos(app, last).items() if d is not None}
+
+    def _intentos(self, app: AppConfig, last: int) -> dict[str, Descargas | None]:
+        """Por commit, sus descargas fallidas; None si se llego a desplegar.
+
+        Se lee del historico en disco, no de la memoria, porque tiene que
+        sobrevivir a los reinicios del servicio. Una linea sin `pull_failed`,
+        anterior a HIG-329, cuenta como despliegue decidido.
         """
         path = self._log_file(app.name)
         try:
             lines = path.read_text(encoding="utf-8").splitlines()[-last:]
         except OSError:
-            return set()
-        shas: set[str] = set()
+            return {}
+        intentos: dict[str, Descargas | None] = {}
         for line in lines:
             try:
-                sha = json.loads(line).get("sha")
+                entrada = json.loads(line)
+                sha, sin_descargar = entrada.get("sha"), entrada.get("pull_failed") is True
             except (json.JSONDecodeError, AttributeError):
                 continue
-            if sha:
-                shas.add(str(sha))
-        return shas
+            if not sha:
+                continue
+            previas = intentos.get(str(sha), Descargas(0, ""))
+            intentos[str(sha)] = (
+                Descargas(previas.veces + 1, str(entrada.get("started_at") or ""))
+                if sin_descargar and previas is not None else None
+            )
+        return intentos

@@ -141,7 +141,9 @@ SSH.
 ADR-0011. GitHub marca como fallida una entrega que no recibió respuesta en 10 s, y **no la
 vuelve a enviar**. El reconciliador consulta cada `RECONCILE_INTERVAL` segundos el último run
 correcto del workflow de cada app y encola lo que falte. Nunca repite un commit que ya figure
-en `/var/log/cd-receiver/<app>.jsonl`, ni pisa una alineación a mano posterior al run.
+en `/var/log/cd-receiver/<app>.jsonl`, ni pisa una alineación a mano posterior al run. La
+excepción es un commit que solo ha fallado al descargarse (`pull_failed: true`): no tocó nada, y
+se repite hasta 5 veces.
 
 **Activación, en dos pasos.** Primero observar, después actuar:
 
@@ -168,7 +170,8 @@ incluido, sale en `errores` como `HTTP 404`.
 | En `/status → reconciliacion` | Significa |
 |---|---|
 | `al dia` | Corre el tag del último run correcto |
-| `omitir: ese commit ya se intento` | Ya se desplegó o falló (rollback). No se repite: para forzarlo, *Redeliver* |
+| `omitir: ese commit ya se intento` | Ya se desplegó, falló (rollback) o agotó las 5 descargas. No se repite: para forzarlo, *Redeliver*, que solo sirve si el webhook llega a este receptor |
+| `desplegar: no se pudo descargar (n de 5 intentos)` | Falló el `pull` y se repite en este ciclo |
 | `omitir: el estado (...) es posterior al run` | Alguien desplegó o alineó a mano después del build. Manda eso |
 | `omitir: el run acaba de terminar` | Se espera al webhook `RECONCILE_GRACE` segundos |
 | `omitir: sin runs correctos recientes` | El workflow no tuvo runs correctos entre sus últimos 20 de la rama, o el nombre de `workflow` del inventario no existe en el repo (revisa que coincida con el `name:` del YAML). Una app que ya corre con su último build sale `al dia`, no esto |
@@ -192,7 +195,9 @@ journalctl -u cd-receiver -n 5 | grep -i avisos   # confirma si quedo activo
 ```
 
 Para comprobarlo sin esperar a un fallo real, apunta `NOTIFY_URL` a un receptor de prueba y
-despliega un tag inexistente: el `pull` fallará y el aviso saldrá.
+despliega un tag inexistente: el `pull` fallará y el aviso saldrá, unos 40 s después, tras los
+dos reintentos. Con el reconciliador activo el aviso dirá que se repetirá solo, pero con un tag
+inventado no ocurre: solo se repite el último run correcto.
 
 ### Con ntfy hace falta una plantilla en la URL
 
@@ -231,10 +236,12 @@ curl -s http://127.0.0.1:9000/status | jq '.history[0]'
 | `healthcheck agotado tras Ns` | La app no arranca o `health_url` es incorrecta | `docker compose logs` de la app; verificar la URL desde el host |
 | `Cannot connect to the Docker daemon` | El socket-proxy no está en pie | `docker compose -f /srv/infra/socket-proxy/docker-compose.yml up -d` |
 | `no existe <ruta>/docker-compose.yml` | `project_dir` mal declarado | Corregir `apps.yml` y recargar |
+| Error de red o de token al hacer `pull` (`pull_failed: true`) | Corte de la WAN o del registro | Ninguna si `will_retry: true`: se repite solo. Si es `false`, desplegar a mano cuando vuelva la red |
 | `timeout tras 600s` | `pull` muy lento o imagen enorme | Subir `command_timeout` en la app |
 
 Si `rolled_back: true`, el servicio **ya está restaurado** en la versión anterior; el arreglo
-no es urgente. Si `rolled_back: false` y `ok: false`, el servicio puede estar caído.
+no es urgente. Si `pull_failed: true`, no se tocó nada y sigue la versión anterior. En los demás
+casos con `rolled_back: false` y `ok: false`, el servicio puede estar caído.
 
 ## Procedimientos
 

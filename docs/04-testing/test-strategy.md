@@ -176,10 +176,7 @@ Contrastado con el `stateDiagram-v2` de `docs/02-design/architecture.md`:
 | Desplegando → Verificando → **Vivo** | `test_rollback_e2e.py::test_el_despliegue_sano_deja_el_servicio_respondiendo` | **Automático** |
 | Verificando → Fallido → **Revirtiendo → Revertido** | `test_rollback_e2e.py::test_el_rollback_restaura_la_version_anterior` | **Automático** |
 | Fallido → **Detenido** (sin tag anterior) | `test_rollback_e2e.py::test_sin_version_anterior_no_hay_rollback` | **Automático** |
-| Encolado → Desplegando → Fallido (error de `pull`) | Humo con GHCR real: `pull` denegado, error capturado y registrado | Manual |
-
-Solo queda una transición sin automatizar, y es la menos interesante: el fallo de `pull` ya está
-cubierto indirectamente por el mismo camino de error.
+| Desplegando → SinDescargar → Encolado / Detenido | `test_deployer.py::TestDescarga`, `test_reconcile.py::TestRepetirDescarga` | Automático |
 
 ## La prueba tiene dientes
 

@@ -55,6 +55,10 @@ class Notificador:
         """Un despliegue correcto solo se anuncia si se pidio expresamente."""
         if not self.habilitado:
             return False
+        # Una descarga que se repite sola avisa al empezar; las siguientes
+        # callan, y al rendirse vuelve a avisar (will_retry pasa a False).
+        if resultado.pull_failed and resultado.will_retry and resultado.pull_attempt > 1:
+            return False
         if self._cuando == SIEMPRE:
             return True
         return not resultado.ok or resultado.rolled_back
@@ -65,6 +69,17 @@ class Notificador:
             return (
                 f"✅ {resultado.app}: desplegado {resultado.tag} "
                 f"en {resultado.seconds:.1f}s"
+            )
+        if resultado.pull_failed:
+            sigue = f"Sigue {resultado.previous_tag}." if resultado.previous_tag else "No se cambio nada."
+            if resultado.will_retry:
+                return (
+                    f"⚠️ {resultado.app}: no se pudieron descargar las imagenes de {resultado.tag}. "
+                    f"{sigue} Se repetira solo; si no lo consigue, avisare otra vez."
+                )
+            return (
+                f"🚨 {resultado.app}: {resultado.tag} no se pudo descargar "
+                f"(intento {resultado.pull_attempt}). {sigue} NO se repetira solo: hay que desplegarlo a mano."
             )
         if resultado.rolled_back:
             anterior = resultado.previous_tag or "la version anterior"
@@ -92,6 +107,8 @@ class Notificador:
             "previous_tag": resultado.previous_tag,
             "ok": resultado.ok,
             "rolled_back": resultado.rolled_back,
+            "pull_failed": resultado.pull_failed,
+            "will_retry": resultado.will_retry,
             "seconds": round(resultado.seconds, 2),
             "error": resultado.error[:_MAX_ERROR],
             "delivery_id": delivery_id,

@@ -10,7 +10,9 @@ Cada cierto tiempo se pregunta a la API de GitHub por el ultimo run correcto
 del workflow de cada app y se compara con lo que corre. La invariante es una
 sola: **solo se recupera lo que el receptor no vio; nunca se repite una
 decision ya tomada.** Un despliegue que fallo y volvio atras, una alineacion a
-mano o un despliegue en cola se respetan tal cual.
+mano o un despliegue en cola se respetan tal cual. Un fallo al descargar las
+imagenes no es una decision: no llego a tocar nada, y se repite hasta un maximo
+(HIG-329).
 """
 
 from __future__ import annotations
@@ -23,7 +25,8 @@ from typing import Any, Callable
 
 import httpx
 
-from .config import AppConfig, Settings
+from .config import AppConfig, Settings, reconciliable
+from .deployer import MAX_DESCARGAS, Descargas
 from .events import IgnoredEvent, match_app, parse_event
 
 logger = logging.getLogger("cd.reconcile")
@@ -46,6 +49,8 @@ class Decision:
     motivo: str
     sha: str | None = None
     run_id: int | None = None
+    # Numero del intento si se repite una descarga fallida; 0 si es una entrega perdida.
+    intento: int = 0
 
 
 def _instante(texto: Any) -> datetime | None:
@@ -56,16 +61,6 @@ def _instante(texto: Any) -> datetime | None:
     except ValueError:
         return None
     return valor if valor.tzinfo else valor.replace(tzinfo=timezone.utc)
-
-
-def reconciliable(app: AppConfig) -> bool:
-    """Solo apps que esperan un workflow con nombre.
-
-    Una app `push` no tiene run que consultar, y una `workflow_run` sin
-    `workflow` aceptaria cualquier workflow correcto del repo: reconciliarla
-    desplegaria con el primero que pasara, sea o no un build.
-    """
-    return app.event == "workflow_run" and bool(app.workflow)
 
 
 def _ultimo_run(app: AppConfig, runs: list[dict]) -> dict | None:
@@ -93,6 +88,7 @@ def planificar(
     en_cola: Callable[[str, str], bool],
     ahora: datetime,
     gracia: float,
+    descargas_fallidas: Callable[[AppConfig], dict[str, Descargas]] = lambda _app: {},
 ) -> list[Decision]:
     """Decide, app por app, si hay un despliegue perdido que recuperar.
 
@@ -153,6 +149,25 @@ def planificar(
 
         terminado = _instante(run.get("updated_at"))
         escrito = _instante(actual.get("updated_at"))
+        fallidas = descargas_fallidas(app).get(sha)
+        if fallidas:
+            # El receptor ya vio este run. Lo que manda es si alguien alineo la
+            # app despues del FALLO: la version anterior pudo terminar de
+            # desplegarse despues del run, y eso no es una decision sobre este.
+            fallo = _instante(fallidas.ultima)
+            if fallo and escrito and escrito >= fallo:
+                decisiones.append(Decision(
+                    app.name, OMITIR,
+                    f"el estado ({escrito.isoformat(timespec='seconds')}) es posterior a la descarga "
+                    "fallida: se respeta", sha, run_id,
+                ))
+                continue
+            decisiones.append(Decision(
+                app.name, DESPLEGAR,
+                f"no se pudo descargar ({fallidas.veces} de {MAX_DESCARGAS} intentos): se repite",
+                sha, run_id, fallidas.veces + 1,
+            ))
+            continue
         if terminado and escrito and escrito >= terminado:
             # Alguien desplego o alineo esta app DESPUES de que acabara el run:
             # esa decision es mas reciente que el evento y manda.
@@ -301,6 +316,7 @@ class Reconciliador:
             en_cola=self._queue.contains,
             ahora=self._reloj(),
             gracia=self._settings.reconcile_grace,
+            descargas_fallidas=self._deployer.failed_pulls,
         )
 
         for decision in decisiones:
@@ -309,6 +325,12 @@ class Reconciliador:
             if self._settings.reconcile_dry_run:
                 logger.warning("[observar] se desplegaria %s %s: %s",
                                decision.app, (decision.sha or "")[:7], decision.motivo)
+                continue
+            if decision.intento:
+                logger.warning("descarga fallida: se encola %s %s: %s",
+                               decision.app, (decision.sha or "")[:7], decision.motivo)
+                self._queue.submit(apps[decision.app], decision.sha,
+                                   f"reintento-{decision.intento}-run-{decision.run_id}")
                 continue
             logger.warning("entrega perdida: se encola %s %s: %s",
                            decision.app, (decision.sha or "")[:7], decision.motivo)

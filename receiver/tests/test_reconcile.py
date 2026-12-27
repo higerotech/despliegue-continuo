@@ -18,7 +18,7 @@ import httpx
 import pytest
 
 from app.config import AppConfig, load_settings
-from app.deployer import Deployer, DeployResult
+from app.deployer import MAX_DESCARGAS, Deployer, DeployResult, Descargas
 from app.queue import DeployQueue
 from app.reconcile import AL_DIA, DESPLEGAR, OMITIR, Reconciliador, planificar
 
@@ -220,6 +220,9 @@ class DeployerFalso:
     def attempted_shas(self, app):
         return set()
 
+    def failed_pulls(self, app):
+        return {}
+
 
 def ajustes(**extra):
     env = {"WEBHOOK_SECRET": "s" * 48, "RECONCILE_INTERVAL": "300"}
@@ -355,6 +358,59 @@ class TestCiclo:
         publicado = json.dumps(rec.snapshot())
         assert "ghp_secreto" not in publicado
         assert rec.snapshot()["con_token"] is True
+
+
+class TestRepetirDescarga:
+    """HIG-329: un fallo de descarga no toco nada, asi que si se puede repetir."""
+
+    @staticmethod
+    def con_historico(tmp_path, cola, fallos, **extra):
+        settings = ajustes(STATE_DIR=str(tmp_path / "s"), LOG_DIR=str(tmp_path / "l"), **extra)
+        deployer, app = Deployer(settings), hacer_app()
+        for _ in range(fallos):
+            deployer._append_log(DeployResult(
+                app=app.name, sha=SHA_NUEVO, tag="sha-d365c76", ok=False, pull_failed=True,
+            ))
+        return Reconciliador(
+            settings, apps=lambda: {app.name: app}, deployer=deployer, queue=cola,
+            transport=api([hacer_run()]), reloj=lambda: AHORA,
+        )
+
+    async def test_lo_repite_y_el_delivery_dice_que_intento_es(self, tmp_path, caplog):
+        cola = ColaFalsa()
+        rec = self.con_historico(tmp_path, cola, fallos=1)
+        decision = unica(await rec.ciclo())
+        assert cola.encolados == [("morocota-api", SHA_NUEVO, "reintento-2-run-101")]
+        assert "descargar" in decision.motivo
+        # No es una entrega perdida: ni el log ni el contador pueden decirlo.
+        assert not any("entrega perdida" in r.message for r in caplog.records)
+        assert rec.snapshot()["recuperados"] == 0
+
+    @pytest.mark.parametrize("escrito, repite", [
+        ("2026-10-23T15:50:00+00:00", True),   # la version anterior termino tarde, antes del fallo
+        ("2026-10-23T15:58:00+00:00", False),  # alguien alineo a mano despues del fallo
+    ], ids=["estado-anterior-al-fallo", "alineada-despues-del-fallo"])
+    def test_el_estado_se_compara_con_el_fallo_y_no_con_el_run(self, escrito, repite):
+        """El run acabo a las 15:40 y su descarga fallo a las 15:55."""
+        fallo = Descargas(1, "2026-10-23T15:55:00+00:00")
+        decision = unica(planificar(
+            {"morocota-api": hacer_app()}, {(REPO, "main"): [hacer_run()]}, {},
+            estado=lambda a: {"current_tag": "sha-ae1138e", "updated_at": escrito},
+            intentados=lambda a: set(), en_cola=lambda n, s: False, ahora=AHORA, gracia=120,
+            descargas_fallidas=lambda a: {SHA_NUEVO: fallo},
+        ))
+        assert (decision.accion == DESPLEGAR) is repite
+
+    async def test_se_rinde_al_llegar_al_maximo(self, tmp_path):
+        cola = ColaFalsa()
+        decision = unica(await self.con_historico(tmp_path, cola, fallos=MAX_DESCARGAS).ciclo())
+        assert decision.accion == OMITIR
+        assert cola.encolados == []
+
+    async def test_en_modo_observar_tampoco_repite(self, tmp_path):
+        cola = ColaFalsa()
+        await self.con_historico(tmp_path, cola, fallos=1, RECONCILE_DRY_RUN="true").ciclo()
+        assert cola.encolados == []
 
 
 class TestAjustes:

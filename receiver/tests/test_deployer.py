@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import threading
+from dataclasses import replace
 from functools import partial
 from http.server import HTTPServer, SimpleHTTPRequestHandler
 from pathlib import Path
@@ -18,7 +19,7 @@ from pathlib import Path
 import pytest
 
 from app.config import AppConfig, Settings
-from app.deployer import CommandError, Deployer
+from app.deployer import MAX_DESCARGAS, CommandError, Deployer
 
 
 @pytest.fixture
@@ -60,7 +61,11 @@ class DeployerFalso(Deployer):
         super().__init__(settings)
         self.comandos: list[list[str]] = []
         self.tags: list[str] = []
+        self.esperas: list[float] = []
         self._fallos = fallos or {}
+
+    async def _esperar(self, segundos):
+        self.esperas.append(segundos)
 
     async def _run(self, app, args, tag):
         self.comandos.append(args)
@@ -187,13 +192,135 @@ class TestFallos:
         app = hacer_app(proyecto)
         await deployer.deploy(app, "1111111aaa")
 
-        # A partir de aqui falla todo, incluido el intento de volver atras.
-        deployer._fallos = {"pull": CommandError("pull", 1, "registro caido")}
+        # A partir de aqui falla todo arranque, incluido el de la vuelta atras.
+        deployer._fallos = {"up -d": CommandError("up", 1, "no arranca")}
         resultado = await deployer.deploy(app, "2222222bbb")
 
         assert resultado.ok is False
         assert resultado.rolled_back is False
         assert any("rollback" in paso.name for paso in resultado.steps)
+
+
+class PullInestable(DeployerFalso):
+    """`pull` falla las primeras `veces` y despues responde, como un corte de red."""
+
+    def __init__(self, settings, veces, codigo=1):
+        super().__init__(settings)
+        self.veces = veces
+        self.codigo = codigo
+
+    async def _run(self, app, args, tag):
+        if "pull" in args and self.veces > 0:
+            self.veces -= 1
+            self.comandos.append(args)
+            raise CommandError("pull", self.codigo, "failed to fetch anonymous token")
+        return await super()._run(app, args, tag)
+
+    def cuantos(self, orden):
+        return sum(orden in comando for comando in self.comandos)
+
+
+class TestDescarga:
+    """HIG-329: el 2026-12-27 un corte de segundos dejo una release sin desplegar."""
+
+    async def test_un_corte_breve_no_impide_el_despliegue(self, settings, proyecto):
+        deployer = PullInestable(settings, veces=2)
+
+        resultado = await deployer.deploy(hacer_app(proyecto), "1a2b3c4d")
+
+        assert resultado.ok
+        assert resultado.pull_failed is False
+        assert deployer.cuantos("pull") == 3
+        assert deployer.esperas == sorted(deployer.esperas) and len(deployer.esperas) == 2
+
+    async def test_si_no_se_descarga_no_se_toca_nada_ni_se_vuelve_atras(self, settings, proyecto):
+        deployer = PullInestable(settings, veces=0)
+        app = hacer_app(proyecto)
+        await deployer.deploy(app, "1111111aaa")
+        deployer.comandos.clear()
+        deployer.veces = 99
+
+        resultado = await deployer.deploy(app, "2222222bbb")
+
+        assert resultado.ok is False
+        assert resultado.pull_failed is True
+        assert resultado.rolled_back is False
+        assert deployer.cuantos("up") == 0, "los contenedores siguen en la version anterior"
+        assert not any("rollback" in paso.name for paso in resultado.steps)
+        assert deployer.read_state(app)["current_tag"] == "sha-1111111"
+
+    async def test_un_pull_que_agota_su_limite_no_se_repite_en_el_momento(self, settings, proyecto):
+        """Cada intento puede durar `command_timeout`: repetirlo bloquearia la cola."""
+        deployer = PullInestable(settings, veces=99, codigo=-1)
+
+        resultado = await deployer.deploy(hacer_app(proyecto), "1a2b3c4d")
+
+        assert resultado.pull_failed is True
+        assert deployer.cuantos("pull") == 1
+
+    async def test_un_fallo_de_arranque_no_es_un_fallo_de_descarga(self, settings, proyecto):
+        deployer = DeployerFalso(settings)
+        app = hacer_app(proyecto)
+        await deployer.deploy(app, "1111111aaa")
+        deployer._fallos = {"up -d": CommandError("up", 1, "no arranca")}
+
+        resultado = await deployer.deploy(app, "2222222bbb")
+
+        assert resultado.pull_failed is False
+        assert "2222222bbb" in deployer.attempted_shas(app)
+
+    async def test_un_fallo_de_descarga_queda_abierto_hasta_el_maximo(self, settings, proyecto):
+        deployer = PullInestable(settings, veces=999)
+        app = hacer_app(proyecto)
+
+        for intento in range(1, MAX_DESCARGAS):
+            await deployer.deploy(app, "1a2b3c4d")
+            assert deployer.attempted_shas(app) == set()
+            assert {s: d.veces for s, d in deployer.failed_pulls(app).items()} == {"1a2b3c4d": intento}
+
+        await deployer.deploy(app, "1a2b3c4d")
+        assert deployer.attempted_shas(app) == {"1a2b3c4d"}
+
+    async def test_un_fallo_de_descarga_seguido_de_exito_queda_cerrado(self, settings, proyecto):
+        deployer = PullInestable(settings, veces=3)
+        app = hacer_app(proyecto)
+
+        assert (await deployer.deploy(app, "1a2b3c4d")).pull_failed is True
+        assert (await deployer.deploy(app, "1a2b3c4d")).ok
+
+        assert deployer.attempted_shas(app) == {"1a2b3c4d"}
+
+    async def test_las_lineas_antiguas_del_historico_siguen_cerradas(self, settings, proyecto):
+        """No tienen `pull_failed`: se tratan como hasta ahora, no se repiten."""
+        deployer = DeployerFalso(settings)
+        app = hacer_app(proyecto)
+        (settings.log_dir / f"{app.name}.jsonl").write_text(
+            json.dumps({"app": app.name, "sha": "1a2b3c4d", "ok": False}) + "\n", encoding="utf-8"
+        )
+
+        assert deployer.attempted_shas(app) == {"1a2b3c4d"}
+        assert deployer.failed_pulls(app) == {}
+
+    @pytest.mark.parametrize("ajuste, app_extra, espera", [
+        ({"reconcile_interval": 300}, {"workflow": "build"}, True),
+        ({"reconcile_interval": 0}, {"workflow": "build"}, False),
+        ({"reconcile_interval": 300, "reconcile_dry_run": True}, {"workflow": "build"}, False),
+        ({"reconcile_interval": 300}, {"workflow": None}, False),
+        ({"reconcile_interval": 300}, {"event": "push"}, False),
+    ], ids=["reconcilia", "sin-reconciliador", "observar", "sin-workflow", "push"])
+    async def test_solo_promete_repetir_si_alguien_lo_va_a_repetir(
+        self, settings, proyecto, ajuste, app_extra, espera
+    ):
+        deployer = PullInestable(replace(settings, **ajuste), veces=99)
+        resultado = await deployer.deploy(hacer_app(proyecto, **app_extra), "1a2b3c4d")
+        assert resultado.will_retry is espera
+
+    async def test_el_ultimo_intento_ya_no_promete_repetir(self, settings, proyecto):
+        deployer = PullInestable(replace(settings, reconcile_interval=300), veces=999)
+        app = hacer_app(proyecto, workflow="build")
+        resultados = [await deployer.deploy(app, "1a2b3c4d") for _ in range(MAX_DESCARGAS)]
+        assert [r.will_retry for r in resultados] == [True] * (MAX_DESCARGAS - 1) + [False]
+        assert [r.pull_attempt for r in resultados] == list(range(1, MAX_DESCARGAS + 1))
 
 
 class TestEstadoYRegistro:

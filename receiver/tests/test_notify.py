@@ -107,6 +107,37 @@ class TestResumen:
         assert "caido" in texto
 
 
+class TestFalloDeDescarga:
+    """HIG-329: se avisa al empezar y al rendirse, no en cada repeticion."""
+
+    @staticmethod
+    def fallo(intento, repetira) -> DeployResult:
+        r = resultado(ok=False, previous_tag="sha-vieja", error="pull fallo")
+        r.pull_failed, r.pull_attempt, r.will_retry = True, intento, repetira
+        return r
+
+    @pytest.mark.parametrize("intento, repetira, avisa", [
+        (1, True, True), (2, True, False), (4, True, False), (5, False, True), (1, False, True),
+    ])
+    @pytest.mark.parametrize("modo", [SOLO_FALLOS, SIEMPRE])
+    def test_cuando_avisa(self, intento, repetira, avisa, modo):
+        assert Notificador(URL, cuando=modo).interesa(self.fallo(intento, repetira)) is avisa
+
+    def test_no_alarma_de_una_caida_que_no_ha_ocurrido(self):
+        texto = Notificador(URL).resumen(self.fallo(1, True))
+        assert "sha-vieja" in texto and "caido" not in texto
+        assert "repetira solo" in texto
+
+    def test_al_rendirse_dice_que_hay_que_actuar(self):
+        texto = Notificador(URL).resumen(self.fallo(5, False))
+        assert "NO se repetira" in texto and "5" in texto
+
+    async def test_el_cuerpo_distingue_el_fallo_de_descarga(self, espia):
+        await Notificador(URL).enviar(self.fallo(1, True), "d-1")
+        cuerpo = espia.enviado[0]["json"]
+        assert cuerpo["pull_failed"] is True and cuerpo["will_retry"] is True
+
+
 class TestCuerpo:
     async def test_lleva_text_y_content_para_slack_y_discord(self, espia):
         await Notificador(URL).enviar(resultado(ok=False), "d-1")
