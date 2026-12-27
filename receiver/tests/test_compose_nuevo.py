@@ -1383,6 +1383,32 @@ class TestLaEntradaEstandar:
         assert fallo.value.code == 3
         assert CANARIO not in f"{fallo.value} {fallo.value.command} {fallo.value.output}"
 
+    @pytest.mark.parametrize("entrada", [(), (VIEJO,)], ids=["sin-entrada", "con-entrada"])
+    async def test_si_acierta_devuelve_solo_la_salida_estandar(self, banco, entrada):
+        """La CLI avisa por stderr de un `config.json` ilegible. Delante del YAML
+        guardado, Compose responderia "failed to parse -" al volver atras."""
+        salida = await Deployer(banco.settings)._run(
+            banco.app, self.python(
+                "print('WARNING: Error loading config file: x', file=sys.stderr, flush=True); "
+                "print('services: {}', flush=True); "
+                # Mas de lo que cabe en la tuberia: si nadie la lee, se cuelga.
+                "sys.stderr.write('ruido' * 40_000)"
+            ), TAG_VIEJO, *entrada,
+        )
+        assert salida.splitlines() == ["services: {}"]
+
+    async def test_si_falla_el_error_lleva_las_dos_salidas(self, banco):
+        """Primero la estandar, aunque el comando escribiera antes en stderr."""
+        with pytest.raises(CommandError) as fallo:
+            await Deployer(banco.settings)._run(
+                banco.app, self.python(
+                    "print('no arranca', file=sys.stderr, flush=True); "
+                    "print('Container api', flush=True); sys.exit(4)"
+                ), TAG_VIEJO,
+            )
+        assert fallo.value.code == 4
+        assert fallo.value.output.split() == ["Container", "api", "no", "arranca"]
+
 
 # ------------------------------------------------------------- regla 6 y campos
 
